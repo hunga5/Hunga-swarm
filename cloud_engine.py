@@ -1,85 +1,198 @@
-"""Cloud adaptation of SWARM agent accounting. Public Kraken quotes only."""
-import json, math, random, sqlite3, time, urllib.request
+"""HUNGA SWARM independent hypothesis cohort, forward paper only."""
+import json, math, sqlite3, time, urllib.request, uuid
 from pathlib import Path
 from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass, asdict
+from strategies import BTC, ETH, Quote, REGISTRY, BY_ID
+
 FEE=.004
 SLIP=.0003
+START=500.
+CAPACITY=1000
+MAX_GAP=20
+MARKETS=(BTC,ETH)
+RELEASE="hypotheses-v1"
+LIMITATIONS=[
+    "Public Kraken REST spot quotes, sampled at local receipt time, not exchange execution timestamps.",
+    "Spot long-only simulated next-quote entries and exits; no perpetual, leveraged or real orders.",
+    "Assumed 0.4% taker fee and 0.03% additional slippage per side, plus quoted spread; not guaranteed live costs.",
+    "Top-of-book displayed size is a cap, not a guarantee of fill. Agents do not compete for simulated liquidity.",
+    "Free Render hosting can sleep; SQLite and reports are ephemeral and may reset on restart/redeploy.",
+    "New independent cohort; legacy four-family fills are not included. Monthly holdout and main-portfolio allocation are not implemented.",
+]
+
+def parse_quotes(raw):
+    if raw.get("error"): raise ValueError("Kraken error")
+    out={}
+    for k,v in raw["result"].items():
+        m={"XXBTZGBP":BTC,"XBTGBP":BTC,"BTCGBP":BTC,"XETHZGBP":ETH,"ETHGBP":ETH}.get(k)
+        if not m: continue
+        q=Quote(float(v["b"][0]),float(v["a"][0]),float(v["b"][2]),float(v["a"][2]))
+        if not all(math.isfinite(x) for x in (q.bid,q.ask,q.bid_size,q.ask_size)) or not (0<q.bid<=q.ask and q.bid_size>=0 and q.ask_size>=0):
+            raise ValueError("Invalid quote")
+        out[m]=q
+    if set(out)!=set(MARKETS): raise ValueError("Incomplete quotes")
+    return out
+
+def public_quotes():
+    with urllib.request.urlopen("https://api.kraken.com/0/public/Ticker?pair=XBTGBP,ETHGBP",timeout=10) as f:
+        return parse_quotes(json.load(f))
+
 @dataclass
 class Agent:
     id:int
     family:str
-    threshold:float
-    hold:int
-    market:str
-    cash:float=500.
+    cash:float=START
     qty:float=0.
     entry:float=0.
+    entry_fee:float=0.
+    entry_mid:float=0.
     opened:int=0
+    signal_at:int=0
+    pending_at:int=0
+    exit_pending_at:int=0
+    exit_pending_reason:str=""
     trades:int=0
+    entries:int=0
     fees:float=0.
-    peak:float=500.
+    peak:float=START
     drawdown:float=0.
-    def equity(self,b,a):
-        return self.cash+self.qty*(b if self.qty>=0 else a)
-    def step(self,t,b,a,s):
+    realized:float=0.
+    evaluated:int=0
+
+    def equity(self,q):
+        # Conservative liquidation mark (estimated exit fee/slippage included).
+        return self.cash+self.qty*q.bid*(1-SLIP)*(1-FEE)
+
+    def step(self,t,h,q):
+        s=BY_ID[self.family]
         fill=None
-        if self.qty and t-self.opened>=self.hold:
-            q=self.qty;p=b*(1-SLIP) if q>0 else a*(1+SLIP)
-            fee=abs(q*p)*FEE
-            entryfee=abs(q*self.entry)*FEE
-            self.cash+=q*p-fee;self.fees+=fee;self.qty=0.;self.trades+=1
-            fill=(self.id,self.opened,t,1 if q>0 else -1,self.entry,p,abs(q),q*(p-self.entry)-fee-entryfee,fee+entryfee)
-        elif not self.qty and abs(s)>=self.threshold and self.cash>10:
-            p=a*(1+SLIP) if s>0 else b*(1-SLIP)
-            self.qty=(1 if s>0 else -1)*min(50.,self.cash*.1)/p
-            fee=abs(self.qty*p)*FEE
-            self.cash-=self.qty*p+fee;self.fees+=fee;self.entry=p;self.opened=t
-        eq=self.equity(b,a);self.peak=max(self.peak,eq);self.drawdown=max(self.drawdown,1-eq/self.peak)
+        self.evaluated+=1
+        if self.qty:
+            if self.exit_pending_at and t>self.exit_pending_at and q.bid_size>=self.qty:
+                p=q.bid*(1-SLIP);fee=self.qty*p*FEE
+                net=self.qty*(p-self.entry)-fee-self.entry_fee
+                self.cash+=self.qty*p-fee;self.fees+=fee;self.trades+=1;self.realized+=net
+                fill=(self.id,self.family,s.market,self.signal_at,self.opened,t,self.entry,p,self.qty,net,self.entry_fee+fee,self.exit_pending_reason)
+                self.qty=0.;self.pending_at=0;self.exit_pending_at=0;self.exit_pending_reason=""
+            elif not self.exit_pending_at:
+                estimated=q.bid*(1-SLIP)*(1-FEE)/(self.entry*(1+FEE))-1
+                adverse=q.mid/self.entry_mid-1
+                reason=("stop" if adverse<=-s.stop else "target" if estimated>=s.target else
+                        "time" if t-self.opened>=s.hold_seconds else "thesis invalidated" if s.invalidated(h,s.market,self.entry_mid) else "")
+                if reason:
+                    self.exit_pending_at=t;self.exit_pending_reason=reason
+        elif self.pending_at:
+            # Signal was generated at a strictly earlier quote. Cancel on stale
+            # signal, abnormally wide spread or insufficient displayed size.
+            if t>self.pending_at:
+                p=q.ask*(1+SLIP)
+                notional=min(50.,self.cash*s.max_fraction)/(1+FEE)
+                qty=notional/p
+                if t-self.pending_at<=MAX_GAP and q.spread<.003 and notional>=5 and qty<=q.ask_size:
+                    fee=notional*FEE
+                    self.qty=qty;self.cash-=notional+fee;self.entry=p;self.entry_fee=fee
+                    self.entry_mid=q.mid;self.opened=t;self.signal_at=self.pending_at
+                    self.entries+=1;self.fees+=fee
+                self.pending_at=0
+        elif q.spread<.003 and s.signal(h,s.market):
+            self.pending_at=t
+        eq=self.equity(q);self.peak=max(self.peak,eq);self.drawdown=max(self.drawdown,1-eq/self.peak)
         return fill
+
+class Engine:
+    def __init__(self,root,mode="public_quote_forward_paper"):
+        if mode not in ("public_quote_forward_paper","synthetic_test"): raise ValueError("Invalid mode")
+        self.root=Path(root);self.mode=mode
+        # Separate DB to avoid mixing legacy four-family experiments with new cohort.
+        # Preserve existing cloud.sqlite if it survives the deploy.
+        self.db=sqlite3.connect(self.root/("hypotheses.sqlite" if mode=="public_quote_forward_paper" else "synthetic.sqlite"))
+        self.db.executescript("""create table if not exists meta(key text primary key,value text);
+        create table if not exists agents(id integer primary key,payload text not null);
+        create table if not exists fills(agent integer,strategy text,market text,signal_at integer,opened integer,closed integer,entry real,exit real,quantity real,net real,fees real,reason text,primary key(agent,opened));
+        create table if not exists history(t integer primary key,equity real not null);""")
+        with self.db:
+            self.db.execute("insert or ignore into meta values ('epoch',?)",(uuid.uuid4().hex,))
+        self.epoch=self.db.execute("select value from meta where key='epoch'").fetchone()[0]
+        saved={a.id:a for p, in self.db.execute("select payload from agents") for a in [Agent(**json.loads(p))]}
+        self.agents=[]
+        for i,s in enumerate(REGISTRY):
+            a=saved.get(i,Agent(i,s.id))
+            if a.family!=s.id: raise ValueError("Registry slot changed; use new cohort, not silent relabel")
+            a.pending_at=0 # don't execute stale signals after restart
+            self.agents.append(a)
+        if set(saved)-set(range(len(REGISTRY))): raise ValueError("Registry removed an existing slot")
+        self.last=self.db.execute("select coalesce(max(t),0) from history").fetchone()[0]
+        self.events=self.db.execute("select count(*) from history").fetchone()[0]
+        self.hist={m:deque(maxlen=120) for m in MARKETS}
+
+    def reset_signals(self):
+        for h in self.hist.values():h.clear()
+        for a in self.agents:a.pending_at=0
+
+    def process(self,t,quotes):
+        if t<=self.last: return None
+        if set(quotes)!=set(MARKETS): raise ValueError("Incomplete quote snapshot")
+        if self.last and t-self.last>MAX_GAP:self.reset_signals()
+        for m in MARKETS:self.hist[m].append(quotes[m])
+        h={m:list(q) for m,q in self.hist.items()}
+        fills=[]
+        # Stage state separately: transaction failure cannot advance memory/accounting.
+        working=[Agent(**asdict(a)) for a in self.agents]
+        for a in working:
+            f=a.step(t,h,quotes[BY_ID[a.family].market])
+            if f:fills.append(f)
+        idle=CAPACITY-len(working)
+        equity=sum(a.equity(quotes[BY_ID[a.family].market]) for a in working)+idle*START
+        try:
+            with self.db:
+                self.db.executemany("insert into fills values (?,?,?,?,?,?,?,?,?,?,?,?)",fills)
+                self.db.executemany("insert or replace into agents values (?,?)",[(a.id,json.dumps(asdict(a),allow_nan=False)) for a in working])
+                self.db.execute("insert into history values (?,?)",(t,equity))
+        except Exception:
+            self.reset_signals()
+            raise
+        self.agents=working;self.last=t;self.events+=1
+        month=datetime.fromtimestamp(t,timezone.utc).strftime("%Y-%m")
+        begin=int(datetime.fromisoformat(month+"-01T00:00:00+00:00").timestamp())
+        monthly=dict(self.db.execute("select agent,sum(net) from fills where closed>=? group by agent",(begin,)))
+        rows=[]
+        for a in working:
+            s=BY_ID[a.family]
+            rows.append(dict(asdict(a),market=s.market,hypothesis=s.hypothesis,data_requirements=s.data,
+                             entry_rule=s.entry,exit_rule=s.exit,hold=s.hold_seconds,stop=s.stop,target=s.target,stop_basis="midquote adverse move",target_basis="estimated net return",
+                             status="implemented",equity=a.equity(quotes[s.market]),monthly_realized=monthly.get(a.id,0.)))
+        # Explicit dormant slots, not falsely counted as distinct strategies or trading agents.
+        rows.extend(dict(id=i,family="unimplemented",status="reserved",market="-",cash=START,equity=START,qty=0.,trades=0,fees=0.,drawdown=0.,monthly_realized=0.) for i in range(len(rows),CAPACITY))
+        report=dict(mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
+            timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
+            implemented_strategies=len(working),reserved_agents=idle,evaluated_agents=len(working),
+            forward_active_agents=sum(a.entries>0 for a in working) if self.mode=="public_quote_forward_paper" else 0,
+            closed_strategy_count=sum(a.trades>0 for a in working),
+            strategy_count_target=CAPACITY,research_equity=equity,main_equity=START,validated_agents=0,
+            main_status="cash only — no validated candidates",events=self.events,
+            closed_trades=sum(a.trades for a in working),open_positions=sum(bool(a.qty) for a in working),
+            total_fees=sum(a.fees for a in working),leaderboard=rows,
+            equity_history=[dict(t=s,equity=e) for s,e in self.db.execute("select * from history order by t desc limit 500").fetchall()[::-1]],
+            recent_trades=[dict(zip(("agent","strategy","market","signal_at","opened","closed","entry","exit","quantity","net","fees","reason"),r),side=1)
+                          for r in self.db.execute("select * from fills order by closed desc,agent limit 200")],
+            limitations=LIMITATIONS)
+        name="forward-report.json" if self.mode=="public_quote_forward_paper" else "synthetic-report.json"
+        p=self.root/name;tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(p)
+        return report
+
 def run(root):
-    db=sqlite3.connect(root/'cloud.sqlite')
-    db.executescript('create table if not exists agents(id integer primary key,payload text);create table if not exists fills(agent integer,opened integer,closed integer,side integer,entry real,exit real,quantity real,net real,fees real,primary key(agent,opened));create table if not exists history(t integer primary key,equity real);')
-    rng=random.Random(2026)
-    agents=[Agent(**json.loads(p)) for p, in db.execute('select payload from agents order by id')]
-    if not agents: agents=[Agent(i,['momentum','reversal','trend','trend_reversal'][i%4],rng.uniform(.00005,.0015),rng.randint(5,120),['BTC/GBP','ETH/GBP'][(i//4)%2]) for i in range(1000)]
-    hist={m:deque(maxlen=60) for m in ('BTC/GBP','ETH/GBP')}
-    last=0;events=0
+    engine=Engine(root)
+    print("SWARM",RELEASE,"registry",len(REGISTRY),"reserved",CAPACITY-len(REGISTRY),"epoch",engine.epoch,flush=True)
     while True:
         try:
-            with urllib.request.urlopen('https://api.kraken.com/0/public/Ticker?pair=XBTGBP,ETHGBP',timeout=10) as f: raw=json.load(f)
-            if raw['error']: raise ValueError('Kraken error')
-            quotes={}
-            for k,v in raw['result'].items():
-                m='BTC/GBP' if 'XBT' in k or 'BTC' in k else 'ETH/GBP' if 'ETH' in k else None
-                b,a=float(v['b'][0]),float(v['a'][0])
-                if m and math.isfinite(b) and math.isfinite(a) and 0<b<=a:quotes[m]=(b,a)
-            if len(quotes)!=2: raise ValueError('Incomplete quotes')
-            t=int(time.time())
-            if t<=last: time.sleep(1);continue
-            signals={}
-            for m,(b,a) in quotes.items():
-                mid=(b+a)/2;h=hist[m];change=mid/h[-1]-1 if h else 0.;h.append(mid);trend=mid/h[0]-1 if len(h)>=10 else 0.
-                signals[m]={'momentum':change,'reversal':-change,'trend':trend,'trend_reversal':-trend}
-            fills=[]
-            for x in agents:
-                fill=x.step(t,*quotes[x.market],signals[x.market][x.family])
-                if fill:fills.append(fill)
-            last=t;events+=1
-            with db:
-                db.executemany('insert or ignore into fills values (?,?,?,?,?,?,?,?,?)',fills)
-                db.executemany('insert or replace into agents values (?,?)',[(x.id,json.dumps(asdict(x))) for x in agents])
-                equity=sum(x.equity(*quotes[x.market]) for x in agents)
-                db.execute('insert or replace into history values (?,?)',(t,equity))
-            month=datetime.fromtimestamp(t,timezone.utc).strftime('%Y-%m')
-            start=int(datetime.fromisoformat(month+'-01T00:00:00+00:00').timestamp())
-            monthly=dict(db.execute('select agent,sum(net) from fills where closed>=? group by agent',(start,)))
-            report=dict(mode='public_quote_forward_paper',generated_at=time.time(),market_timestamp=t,accounting_currency='GBP',month=month,agents=len(agents),research_equity=equity,main_equity=500,validated_agents=0,events=events,closed_trades=sum(x.trades for x in agents),open_positions=sum(bool(x.qty) for x in agents),leaderboard=[dict(asdict(x),equity=x.equity(*quotes[x.market]),monthly_realized=monthly.get(x.id,0)) for x in agents],equity_history=[dict(t=s,equity=e) for s,e in db.execute('select * from history order by t desc limit 500').fetchall()[::-1]],recent_trades=[dict(zip(('agent','opened','closed','side','entry','exit','quantity','net','fees'),r)) for r in db.execute('select * from fills order by closed desc limit 100')],limitations=['Public REST polling, not streaming; hypothetical shorts and top-of-book fills','0.4% fees and 0.03% slippage per side','Free hosting storage is ephemeral; no automatic strategy replication'])
-            p=root/'forward-report.json';tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(p)
-            if events%30==1:print('Paper quote cycles',events,'closed',report['closed_trades'],flush=True)
+            quotes=public_quotes()
+            report=engine.process(int(time.time()),quotes)
+            if report and (report["events"]%15==1 or report["closed_trades"] and report["recent_trades"][0]["closed"]==report["market_timestamp"]):
+                print("Paper quote cycles",report["events"],"closed",report["closed_trades"],"strategies",report["implemented_strategies"],"forward_active",report["forward_active_agents"],flush=True)
         except Exception as exc:
-            print('Paper feed error',type(exc).__name__,flush=True)
-            for h in hist.values():h.clear()
+            print("Paper feed/engine error",type(exc).__name__,flush=True)
+            engine.reset_signals()
             time.sleep(5)
         time.sleep(2)
