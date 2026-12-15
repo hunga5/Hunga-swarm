@@ -30,6 +30,14 @@ class Quote:
         return (self.bid_size - self.ask_size) / total if total else 0.
 
 @dataclass(frozen=True)
+class Trade:
+    id: int
+    timestamp: float
+    price: float
+    size: float
+    side: str
+
+@dataclass(frozen=True)
 class Strategy:
     id: str
     market: str
@@ -134,6 +142,53 @@ def bid_retreats(h,m,e):
     q=h[m]
     return len(q)>=2 and q[-1].bid<q[-2].bid
 
+# These strategies consume fresh public BTC/USD executions, not fabricated
+# ticks or the GBP quote imbalance used by the original cohort.
+def flow_parts(h):
+    return h.get("trade_new", []), h.get("trade_previous", [])
+
+
+def taker_flow(h,m):
+    new,_=flow_parts(h)
+    if len(new)<4:return False
+    buy=sum(x.size for x in new if x.side=="b")
+    total=sum(x.size for x in new)
+    return total>0 and buy/total>.72 and new[-1].price>new[0].price
+
+
+def block_follow(h,m):
+    new,previous=flow_parts(h)
+    if len(previous)<12 or not new:return False
+    typical=median(x.size for x in previous[-40:])
+    return typical>0 and any(x.side=="b" and x.size>max(.01,8*typical)
+                             and new[-1].price>=x.price for x in new)
+
+
+def sell_absorption(h,m):
+    new,previous=flow_parts(h)
+    if len(previous)<5 or len(new)<3:return False
+    last=previous[-5:]
+    total=sum(x.size for x in last)
+    sold=sum(x.size for x in last if x.side=="s")
+    return total>0 and sold/total>.75 and new[-1].price>max(x.price for x in last) and any(x.side=="b" for x in new)
+
+
+def sell_flow(h,m,e):
+    new,_=flow_parts(h)
+    if not new:return False
+    total=sum(x.size for x in new)
+    return total>0 and sum(x.size for x in new if x.side=="s")/total>.70
+
+
+def block_rejected(h,m,e):
+    new,previous=flow_parts(h)
+    return bool(new and previous and new[-1].price<min(x.price for x in previous[-5:]))
+
+
+def resumed_sell_pressure(h,m,e):
+    new,_=flow_parts(h)
+    return len(new)>=3 and all(x.side=="s" for x in new[-3:]) and new[-1].price<new[-3].price
+
 REGISTRY=(
     Strategy("quote-drift",BTC,"Repeated upward repricing may persist.","4 midquotes","3 successive increases and >10 bp cumulative drift","Down tick below entry or risk/time cap",rising_quotes,last_down,60,.006,.015),
     Strategy("sell-exhaustion",ETH,"A sharp sell impulse followed by a new low and bounce may exhaust sellers.","4 midquotes","Drop >30 bp, lower quote, then rebound >5 bp","Fresh low or risk/time cap",exhaustion,new_low,120,.008,.018),
@@ -145,6 +200,9 @@ REGISTRY=(
     Strategy("btc-leads-eth",ETH,"An abrupt BTC move may reach ETH with a delay.","4 synchronized BTC and ETH midquotes","BTC rises >20 bp while ETH moves <5 bp","BTC reverses or risk/time cap",lead_lag,leader_reverses,120,.007,.015),
     Strategy("eth-relative-reversion",ETH,"A rebound from ETH underperformance versus BTC may close a relative-price dislocation.","31 synchronized BTC and ETH midquotes","ETH/BTC ratio >40 bp below rolling median, ticking up","Ratio reaches median or risk/time cap",relative_dislocation,ratio_recovers,240,.01,.02),
     Strategy("bid-led-reprice",BTC,"A rising bid toward a stationary ask may precede two-sided repricing.","2 bid/ask quotes and sizes","Bid rises >3 bp, ask unchanged, spread narrows >40%","Bid retreats or risk/time cap",bid_reprice,bid_retreats,60,.005,.012),
+    Strategy("usd-buy-flow",BTC,"Persistent signed buying in the liquid BTC/USD market may lead BTC/GBP repricing.","Fresh BTC/USD public executions and BTC/GBP quotes","At least 4 new prints, buy volume share >72%, rising execution price","Sell volume share >70% or risk/time cap",taker_flow,sell_flow,90,.007,.015),
+    Strategy("usd-block-follow",BTC,"Unusually large BTC/USD buy executions may reveal demand not represented by typical prints.","Fresh BTC/USD executions plus 12 prior prints","Buy print exceeds 8x prior median and 0.01 BTC with no subsequent rejection in batch","Executed price falls below last 5 prior prints or risk/time cap",block_follow,block_rejected,150,.008,.018),
+    Strategy("usd-sell-absorption",BTC,"A sell-dominated execution sequence that is reclaimed by new buys may indicate absorption.","Fresh BTC/USD executions and 5 prior prints","Prior sell volume >75%, new prints reclaim prior high with a buy","Three consecutive falling sell executions or risk/time cap",sell_absorption,resumed_sell_pressure,120,.008,.018),
 )
 BY_ID={s.id:s for s in REGISTRY}
 assert len(BY_ID)==len(REGISTRY)==len({s.signal for s in REGISTRY})

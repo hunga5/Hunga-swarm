@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass, asdict
-from strategies import BTC, ETH, Quote, REGISTRY, BY_ID
+from strategies import BTC, ETH, Quote, Trade, REGISTRY, BY_ID
 
 FEE=.004
 SLIP=.0003
@@ -12,9 +12,9 @@ START=500.
 CAPACITY=1000
 MAX_GAP=20
 MARKETS=(BTC,ETH)
-RELEASE="hypotheses-v1"
+RELEASE="hypotheses-v2-flow"
 LIMITATIONS=[
-    "Public Kraken REST spot quotes, sampled at local receipt time, not exchange execution timestamps.",
+    "Public Kraken REST spot quotes, sampled at local receipt time. New BTC/USD execution feed uses exchange trade IDs/timestamps and is polled at low frequency.",
     "Spot long-only simulated next-quote entries and exits; no perpetual, leveraged or real orders.",
     "Assumed 0.4% taker fee and 0.03% additional slippage per side, plus quoted spread; not guaranteed live costs.",
     "Top-of-book displayed size is a cap, not a guarantee of fill. Agents do not compete for simulated liquidity.",
@@ -34,6 +34,45 @@ def parse_quotes(raw):
         out[m]=q
     if set(out)!=set(MARKETS): raise ValueError("Incomplete quotes")
     return out
+
+def parse_trades(raw):
+    if raw.get("error"):raise ValueError("Kraken trade error")
+    result=raw["result"]
+    rows=result.get("XXBTZUSD",result.get("XBTUSD",result.get("BTCUSD")))
+    if not isinstance(rows,list):raise ValueError("Missing BTC/USD executions")
+    cursor=str(result["last"])
+    if not cursor.isdigit():raise ValueError("Invalid trade cursor")
+    out=[]
+    for row in rows:
+        x=Trade(int(row[6]),float(row[2]),float(row[0]),float(row[1]),row[3])
+        if x.id<0 or not all(math.isfinite(v) and v>0 for v in (x.timestamp,x.price,x.size)) or x.side not in ("b","s"):
+            raise ValueError("Invalid execution")
+        out.append(x)
+    return cursor,sorted(out,key=lambda x:x.id)
+
+class TradeFeed:
+    """First batch seeds only a cursor. Never treat retrospective prints as forward."""
+    def __init__(self):
+        self.cursor=None;self.last_id=-1;self.last_poll=0
+        self.start=time.time();self.error="";self.samples=0
+    def poll(self):
+        if time.monotonic()-self.last_poll<6:return []
+        self.last_poll=time.monotonic()
+        try:
+            query="pair=XBTUSD&count=1000"+("&since="+self.cursor if self.cursor else "")
+            with urllib.request.urlopen("https://api.kraken.com/0/public/Trades?"+query,timeout=5) as f:
+                cursor,rows=parse_trades(json.load(f))
+            now=time.time()
+            first=self.cursor is None
+            self.cursor=cursor;fresh=[]
+            for x in rows:
+                if x.id<=self.last_id:continue
+                self.last_id=x.id
+                if not first and max(self.start,now-20)<=x.timestamp<=now+2:fresh.append(x)
+            self.samples+=len(fresh);self.error=""
+            return fresh
+        except Exception as exc:
+            self.error=type(exc).__name__;return []
 
 def public_quotes():
     with urllib.request.urlopen("https://api.kraken.com/0/public/Ticker?pair=XBTGBP,ETHGBP",timeout=10) as f:
@@ -60,6 +99,9 @@ class Agent:
     drawdown:float=0.
     realized:float=0.
     evaluated:int=0
+    signals:int=0
+    rejected_entries:int=0
+    spread_blocks:int=0
 
     def equity(self,q):
         # Conservative liquidation mark (estimated exit fee/slippage included).
@@ -95,9 +137,12 @@ class Agent:
                     self.qty=qty;self.cash-=notional+fee;self.entry=p;self.entry_fee=fee
                     self.entry_mid=q.mid;self.opened=t;self.signal_at=self.pending_at
                     self.entries+=1;self.fees+=fee
+                else:self.rejected_entries+=1
                 self.pending_at=0
-        elif q.spread<.003 and s.signal(h,s.market):
-            self.pending_at=t
+        elif s.signal(h,s.market):
+            self.signals+=1
+            if q.spread<.003:self.pending_at=t
+            else:self.spread_blocks+=1
         eq=self.equity(q);self.peak=max(self.peak,eq);self.drawdown=max(self.drawdown,1-eq/self.peak)
         return fill
 
@@ -126,17 +171,24 @@ class Engine:
         self.last=self.db.execute("select coalesce(max(t),0) from history").fetchone()[0]
         self.events=self.db.execute("select count(*) from history").fetchone()[0]
         self.hist={m:deque(maxlen=120) for m in MARKETS}
+        self.trade_history=deque(maxlen=100);self.last_trade_id=-1;self.forward_prints=0
 
     def reset_signals(self):
         for h in self.hist.values():h.clear()
+        self.trade_history.clear()
         for a in self.agents:a.pending_at=0
 
-    def process(self,t,quotes):
+    def process(self,t,quotes,trades=(),feed_error=""):
         if t<=self.last: return None
         if set(quotes)!=set(MARKETS): raise ValueError("Incomplete quote snapshot")
         if self.last and t-self.last>MAX_GAP:self.reset_signals()
         for m in MARKETS:self.hist[m].append(quotes[m])
         h={m:list(q) for m,q in self.hist.items()}
+        # Deduplicate even if a replaying source supplies the same identifiers.
+        fresh=[x for x in sorted(trades,key=lambda x:x.id) if x.id>self.last_trade_id and t-20<=x.timestamp<=t+2]
+        fresh=list({x.id:x for x in fresh}.values())
+        h["trade_previous"]=[x for x in self.trade_history if t-x.timestamp<=60]
+        h["trade_new"]=fresh
         fills=[]
         # Stage state separately: transaction failure cannot advance memory/accounting.
         working=[Agent(**asdict(a)) for a in self.agents]
@@ -154,6 +206,8 @@ class Engine:
             self.reset_signals()
             raise
         self.agents=working;self.last=t;self.events+=1
+        if fresh:
+            self.last_trade_id=fresh[-1].id;self.forward_prints+=len(fresh);self.trade_history.extend(fresh)
         month=datetime.fromtimestamp(t,timezone.utc).strftime("%Y-%m")
         begin=int(datetime.fromisoformat(month+"-01T00:00:00+00:00").timestamp())
         monthly=dict(self.db.execute("select agent,sum(net) from fills where closed>=? group by agent",(begin,)))
@@ -173,7 +227,7 @@ class Engine:
             strategy_count_target=CAPACITY,research_equity=equity,main_equity=START,validated_agents=0,
             main_status="cash only — no validated candidates",events=self.events,
             closed_trades=sum(a.trades for a in working),open_positions=sum(bool(a.qty) for a in working),
-            total_fees=sum(a.fees for a in working),leaderboard=rows,
+            total_fees=sum(a.fees for a in working),signals=sum(a.signals for a in working),rejected_entries=sum(a.rejected_entries for a in working),spread_blocks=sum(a.spread_blocks for a in working),forward_trade_prints=self.forward_prints,trade_feed_error=feed_error,leaderboard=rows,
             equity_history=[dict(t=s,equity=e) for s,e in self.db.execute("select * from history order by t desc limit 500").fetchall()[::-1]],
             recent_trades=[dict(zip(("agent","strategy","market","signal_at","opened","closed","entry","exit","quantity","net","fees","reason"),r),side=1)
                           for r in self.db.execute("select * from fills order by closed desc,agent limit 200")],
@@ -183,14 +237,15 @@ class Engine:
         return report
 
 def run(root):
-    engine=Engine(root)
+    engine=Engine(root);trade_feed=TradeFeed()
     print("SWARM",RELEASE,"registry",len(REGISTRY),"reserved",CAPACITY-len(REGISTRY),"epoch",engine.epoch,flush=True)
     while True:
         try:
+            trades=trade_feed.poll()
             quotes=public_quotes()
-            report=engine.process(int(time.time()),quotes)
+            report=engine.process(int(time.time()),quotes,trades,trade_feed.error)
             if report and (report["events"]%15==1 or report["closed_trades"] and report["recent_trades"][0]["closed"]==report["market_timestamp"]):
-                print("Paper quote cycles",report["events"],"closed",report["closed_trades"],"strategies",report["implemented_strategies"],"forward_active",report["forward_active_agents"],flush=True)
+                print("Paper quote cycles",report["events"],"closed",report["closed_trades"],"strategies",report["implemented_strategies"],"forward_active",report["forward_active_agents"],"signals",report["signals"],"rejected",report["rejected_entries"],"prints",report["forward_trade_prints"],"feed_error",report["trade_feed_error"] or "none",flush=True)
         except Exception as exc:
             print("Paper feed/engine error",type(exc).__name__,flush=True)
             engine.reset_signals()
