@@ -9,8 +9,22 @@ import dashboard
 def q(mid=100.,spread=.0004,b=10.,a=10.):
     return Quote(mid*(1-spread/2),mid*(1+spread/2),b,a)
 
-def H(btc=None,eth=None,new=None,previous=None):
-    return {BTC:btc or [q()]*40,ETH:eth or [q()]*40,"trade_new":new or [],"trade_previous":previous or []}
+def H(btc=None,eth=None,new=None,previous=None,**kwargs):
+    h={m:[q()]*40 for m in MARKETS}
+    h.update({BTC:btc or h[BTC],ETH:eth or h[ETH],"trade_new":new or [],"trade_previous":previous or []})
+    for key,values in kwargs.items():h[globals()[key]]=values
+    return h
+
+def snapshot(btc=None,eth=None):
+    d={m:q() for m in MARKETS}
+    if btc is not None:d[BTC]=btc
+    if eth is not None:d[ETH]=eth
+    return d
+
+def cross_fixture(overrides):
+    h=H()
+    for m,prices in overrides.items():h[m]=[q(x) for x in prices]
+    return h
 
 def print_trade(i,price=100,size=.001,side="b",timestamp=100):
     return Trade(i,timestamp,price,size,side)
@@ -31,22 +45,30 @@ class StrategyTests(unittest.TestCase):
             "usd-buy-flow":H(new=[print_trade(i,100+i*.01) for i in range(4)]),
             "usd-block-follow":H(previous=[print_trade(i) for i in range(12)],new=[print_trade(12,100,.02)]),
             "usd-sell-absorption":H(previous=[print_trade(i,100,.001,"s") for i in range(5)],new=[print_trade(5,100.01),print_trade(6,100.03,.001,"s"),print_trade(7,100.04)]),
+            "broad-market-thrust":cross_fixture({m:[100,100,100,100.1] for m in MARKETS if m!=SOL}),
+            "cross-sectional-rotation":cross_fixture({XRP:[100,100,100,99.8,99.8,99.8,100.1]}),
+            "dispersion-convergence":cross_fixture({ADA:[100,99.9,99.8,99.5,99.5,99.5,99.6]}),
+            "defensive-relative-strength":cross_fixture({m:[100,100,100,100,100.05 if m==DOT else 99.9] for m in MARKETS}),
+            "execution-vwap-reclaim":H(previous=[print_trade(i,101) for i in range(9)]+[print_trade(9,99)],new=[print_trade(10,99),print_trade(11,102)]),
+            "small-buy-barrage":H(new=[print_trade(i,100+i*.01,.001,"b") for i in range(4)]+[print_trade(4,100.05,.03,"s")]),
+            "two-sided-price-acceptance":H(previous=[print_trade(i,100,.001,"b" if i%2 else "s") for i in range(5)],new=[print_trade(5,100.1)]),
+            "bid-liquidity-refill":H(eth=[q(b=10,a=10),q(b=3,a=10),q(b=15,a=9)]),
         }
-        self.assertEqual(set(cases),set(BY_ID))
+        self.assertEqual(set(cases),{s.id for s in BASE_REGISTRY})
         self.assertEqual(len(REGISTRY),len({s.signal for s in REGISTRY}))
         signatures=set()
-        for s in REGISTRY:
+        for s in BASE_REGISTRY:
             with self.subTest(strategy=s.id):
                 self.assertTrue(s.signal(cases[s.id],s.market))
                 self.assertFalse(s.signal(H(),s.market))
-                self.assertFalse(s.signal({BTC:[q()],ETH:[q()]},s.market))
+                self.assertFalse(s.signal({m:[q()] for m in MARKETS},s.market))
                 sig=tuple(bool(s.signal(case,s.market)) for case in cases.values())
                 self.assertNotIn(sig,signatures,"Fixtures show duplicate behavior")
                 signatures.add(sig)
 
     def test_parse_kraken_and_reject_invalid(self):
         row={"b":["99","1","2.5"],"a":["100","1","3.5"]}
-        raw={"error":[],"result":{"XXBTZGBP":row,"XETHZGBP":row}}
+        raw={"error":[],"result":{k:row for k in ("XXBTZGBP","XETHZGBP","SOLGBP","XRPGBP","ADAGBP","DOTGBP")}}
         self.assertEqual(parse_quotes(raw)[BTC],Quote(99,100,2.5,3.5))
         for bad in ({"error":["bad"]}, {"error":[],"result":{"XXBTZGBP":row}},
                     {"error":[],"result":{"XXBTZGBP":{"a":["nan","1","1"],"b":["99","1","1"]},"XETHZGBP":row}}):
@@ -78,7 +100,7 @@ class AccountingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as p:
             e=Engine(p,"synthetic_test")
             for t,x in enumerate([100,100.05,100.1,100.2,100.25],100):
-                r=e.process(t,{BTC:q(x),ETH:q()})
+                r=e.process(t,snapshot(q(x)))
             self.assertEqual(r["implemented_strategies"],len(REGISTRY))
             self.assertEqual(r["reserved_agents"],CAPACITY-len(REGISTRY))
             self.assertEqual(len(r["leaderboard"]),CAPACITY)
@@ -89,24 +111,24 @@ class AccountingTests(unittest.TestCase):
             old_epoch=e.epoch;old_equity=r["research_equity"];e.db.close()
             e=Engine(p,"synthetic_test")
             self.assertEqual(e.epoch,old_epoch)
-            self.assertIsNone(e.process(104,{BTC:q(),ETH:q()}))
-            r=e.process(200,{BTC:q(100.25),ETH:q()})
+            self.assertIsNone(e.process(104,snapshot()))
+            r=e.process(200,snapshot(q(100.25)))
             self.assertAlmostEqual(r["research_equity"],old_equity)
-            r=e.process(201,{BTC:q(100.25),ETH:q()})
+            r=e.process(201,snapshot(q(100.25)))
             self.assertGreater(r["closed_trades"],0)
             self.assertIn("quote-drift",{f["strategy"] for f in r["recent_trades"]})
-            e.process(400,{BTC:q(100.25),ETH:q()})
-            r=e.process(401,{BTC:q(100.25),ETH:q()})
+            e.process(400,snapshot(q(100.25)))
+            r=e.process(401,snapshot(q(100.25)))
             self.assertEqual(r["open_positions"],0)
             self.assertFalse((Path(p)/"forward-report.json").exists())
             e.db.close()
 
     def test_failed_transaction_rollback(self):
         with tempfile.TemporaryDirectory() as p:
-            e=Engine(p,"synthetic_test");e.process(100,{BTC:q(),ETH:q()})
+            e=Engine(p,"synthetic_test");e.process(100,snapshot())
             e.db.execute("create trigger fail_history before insert on history begin select raise(abort,'test failure');end;")
             before=[a.evaluated for a in e.agents]
-            with self.assertRaises(Exception):e.process(101,{BTC:q(),ETH:q()})
+            with self.assertRaises(Exception):e.process(101,snapshot())
             self.assertEqual(e.last,100)
             self.assertEqual([a.evaluated for a in e.agents],before)
             self.assertEqual(e.db.execute("select count(*) from history").fetchone()[0],1)
@@ -119,10 +141,10 @@ class TradeFlowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as p:
             e=Engine(p,"synthetic_test")
             trades=[print_trade(i,100+i*.02,.002,timestamp=100) for i in range(4)]
-            r=e.process(100,{BTC:q(),ETH:q()},trades)
+            r=e.process(100,snapshot(),trades)
             self.assertEqual(r["forward_trade_prints"],4)
-            self.assertEqual(r["signals"],1)
-            r=e.process(101,{BTC:q(),ETH:q()},trades)
+            self.assertGreaterEqual(r["signals"],1)
+            r=e.process(101,snapshot(),trades)
             self.assertEqual(r["forward_trade_prints"],4)
             a=next(x for x in r["leaderboard"] if x["family"]=="usd-buy-flow")
             self.assertEqual(a["entries"],1)
@@ -142,6 +164,66 @@ class TradeFlowTests(unittest.TestCase):
             f.last_poll=0;self.assertEqual([x.id for x in f.poll()],[2])
             f.last_poll=0;self.assertEqual(f.poll(),[])
 
+class CompetitionTests(unittest.TestCase):
+    def test_all_agents_distinct_boolean_programs(self):
+        self.assertEqual(len(REGISTRY),1000)
+        self.assertEqual(len(BASE_REGISTRY),21)
+        self.assertEqual(len(SHADOW_REGISTRY),256)
+        self.assertFalse(set(BY_ID)&{x.id for x in SHADOW_REGISTRY})
+        keys=set()
+        for s in REGISTRY:
+            key=(s.base_id or s.id,tuple(sorted(s.conditions)))
+            self.assertNotIn(key,keys);keys.add(key)
+            if s.kind!="conditional":continue
+            self.assertTrue(s.conditions)
+            self.assertEqual(len({c.split(":")[0] for c in s.conditions}),len(s.conditions))
+            self.assertFalse(any(c.split(":")[0] in EXCLUDES[s.base_id] for c in s.conditions))
+            # Construct a symbolic witness for the Boolean program. Omitting any
+            # required predicate disables it; missing parent event disables it.
+            h={"research_signals":{x.id:x.id==s.base_id for x in BASE_REGISTRY},
+               "research_context":{m:frozenset(s.conditions) for m in MARKETS}}
+            self.assertTrue(s.signal(h,s.market))
+            for c in s.conditions:
+                h["research_context"][s.market]=frozenset(x for x in s.conditions if x!=c)
+                self.assertFalse(s.signal(h,s.market))
+            h["research_context"][s.market]=frozenset(s.conditions)
+            h["research_signals"][s.base_id]=False
+            self.assertFalse(s.signal(h,s.market))
+
+    def test_thousand_active_accounts_and_conservation(self):
+        with tempfile.TemporaryDirectory() as p:
+            e=Engine(p,"synthetic_test")
+            r=e.process(100,snapshot())
+            self.assertEqual(r["evaluated_agents"],1000)
+            self.assertEqual(r["reserved_agents"],0)
+            self.assertEqual(r["base_mechanisms"],21)
+            self.assertEqual(r["conditional_challengers"],979)
+            self.assertEqual(r["shadow_candidates"],256)
+            self.assertEqual(r["research_equity"],500000)
+            self.assertEqual(len({a["competition_rank"] for a in r["leaderboard"]}),1000)
+            self.assertTrue(all(a["cash"]==500 and a["evaluated"]==1 for a in r["leaderboard"]))
+            self.assertEqual(r["competition_evidence_ready"],0)
+            e.db.close()
+
+    def test_monthly_holdout_freezes_then_tests_future(self):
+        from datetime import datetime,timezone
+        def month_ts(month,day):return int(datetime.fromisoformat(f"{month}-{day:02d}T00:00:00+00:00").timestamp())
+        with tempfile.TemporaryDirectory() as p:
+            e=Engine(p,"synthetic_test")
+            for month in ("2026-10","2026-11"):
+                with e.db:
+                    e.db.executemany("insert into history values (?,500000)",[(month_ts(month,day),) for day in range(1,21)])
+                    for i in range(30):
+                        t=month_ts(month,1+i//2)+i
+                        e.db.execute("insert into fills values (?,?,?,?,?,?,?,?,?,?,?,?)",(0,"quote-drift",BTC,t-2,t-1,t,100,101,.1,.07,.03,"fixture"))
+                if month=="2026-10":
+                    first=e.monthly_tournament("2026-11")
+                    self.assertEqual(first["selected"],[0])
+                    self.assertEqual(first["passed_previous_holdout"],[])
+            second=e.monthly_tournament("2026-12")
+            self.assertEqual(second["passed_previous_holdout"],[0])
+            e.db.close()
+
 class HttpTests(unittest.TestCase):
     def test_routes(self):
         with tempfile.TemporaryDirectory() as p:
@@ -158,5 +240,9 @@ class HttpTests(unittest.TestCase):
                             if method=="HEAD":self.assertEqual(f.read(),b"")
                             elif path.startswith("/api"):self.assertEqual(json.load(f)["market_timestamp"],100)
                             else:self.assertIn(b"HUNGA SWARM",f.read())
+                    import gzip
+                    with urllib.request.urlopen(urllib.request.Request(url+"/api/report",headers={"Accept-Encoding":"gzip"})) as f:
+                        self.assertEqual(f.headers.get("Content-Encoding"),"gzip")
+                        self.assertEqual(json.loads(gzip.decompress(f.read()))["market_timestamp"],100)
                 finally:server.shutdown();server.server_close();thread.join()
 if __name__=="__main__": unittest.main()

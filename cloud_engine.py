@@ -4,29 +4,29 @@ from pathlib import Path
 from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass, asdict
-from strategies import BTC, ETH, Quote, Trade, REGISTRY, BY_ID
+from strategies import BTC, ETH, SOL, XRP, ADA, DOT, MARKETS, Quote, Trade, REGISTRY, BASE_REGISTRY, SHADOW_REGISTRY, BY_ID, prepare_research
 
 FEE=.004
 SLIP=.0003
 START=500.
 CAPACITY=1000
 MAX_GAP=20
-MARKETS=(BTC,ETH)
-RELEASE="hypotheses-v2-flow"
+RELEASE="competition-v3"
 LIMITATIONS=[
-    "Public Kraken REST spot quotes, sampled at local receipt time. New BTC/USD execution feed uses exchange trade IDs/timestamps and is polled at low frequency.",
+    "Public Kraken REST quotes for six GBP spot assets and fresh BTC/USD execution flow. Quote timestamps are local receipt times.",
     "Spot long-only simulated next-quote entries and exits; no perpetual, leveraged or real orders.",
     "Assumed 0.4% taker fee and 0.03% additional slippage per side, plus quoted spread; not guaranteed live costs.",
     "Top-of-book displayed size is a cap, not a guarantee of fill. Agents do not compete for simulated liquidity.",
     "Free Render hosting can sleep; SQLite and reports are ephemeral and may reset on restart/redeploy.",
-    "New independent cohort; legacy four-family fills are not included. Monthly holdout and main-portfolio allocation are not implemented.",
+    "21 manually defined mechanisms and 979 distinct conditional challenger programs. Conditioned variants may overlap economically; structural uniqueness is not proof of independence or profitability.",
+    "Tournament scores use net realized returns shrunk toward zero. Minimum evidence gates and monthly chronological holdout are research heuristics, not proof of statistical significance. The main portfolio stays in cash until a separate allocation implementation.",
 ]
 
 def parse_quotes(raw):
     if raw.get("error"): raise ValueError("Kraken error")
     out={}
     for k,v in raw["result"].items():
-        m={"XXBTZGBP":BTC,"XBTGBP":BTC,"BTCGBP":BTC,"XETHZGBP":ETH,"ETHGBP":ETH}.get(k)
+        m={"XXBTZGBP":BTC,"XBTGBP":BTC,"BTCGBP":BTC,"XETHZGBP":ETH,"ETHGBP":ETH,"SOLGBP":SOL,"XXRPZGBP":XRP,"XRPGBP":XRP,"ADAGBP":ADA,"DOTGBP":DOT}.get(k)
         if not m: continue
         q=Quote(float(v["b"][0]),float(v["a"][0]),float(v["b"][2]),float(v["a"][2]))
         if not all(math.isfinite(x) for x in (q.bid,q.ask,q.bid_size,q.ask_size)) or not (0<q.bid<=q.ask and q.bid_size>=0 and q.ask_size>=0):
@@ -75,7 +75,7 @@ class TradeFeed:
             self.error=type(exc).__name__;return []
 
 def public_quotes():
-    with urllib.request.urlopen("https://api.kraken.com/0/public/Ticker?pair=XBTGBP,ETHGBP",timeout=10) as f:
+    with urllib.request.urlopen("https://api.kraken.com/0/public/Ticker?pair=XBTGBP,ETHGBP,SOLGBP,XRPGBP,ADAGBP,DOTGBP",timeout=10) as f:
         return parse_quotes(json.load(f))
 
 @dataclass
@@ -94,6 +94,8 @@ class Agent:
     exit_pending_reason:str=""
     trades:int=0
     entries:int=0
+    wins:int=0
+    losses:int=0
     fees:float=0.
     peak:float=START
     drawdown:float=0.
@@ -116,6 +118,7 @@ class Agent:
                 p=q.bid*(1-SLIP);fee=self.qty*p*FEE
                 net=self.qty*(p-self.entry)-fee-self.entry_fee
                 self.cash+=self.qty*p-fee;self.fees+=fee;self.trades+=1;self.realized+=net
+                self.wins+=int(net>0);self.losses+=int(net<0)
                 fill=(self.id,self.family,s.market,self.signal_at,self.opened,t,self.entry,p,self.qty,net,self.entry_fee+fee,self.exit_pending_reason)
                 self.qty=0.;self.pending_at=0;self.exit_pending_at=0;self.exit_pending_reason=""
             elif not self.exit_pending_at:
@@ -156,7 +159,10 @@ class Engine:
         self.db.executescript("""create table if not exists meta(key text primary key,value text);
         create table if not exists agents(id integer primary key,payload text not null);
         create table if not exists fills(agent integer,strategy text,market text,signal_at integer,opened integer,closed integer,entry real,exit real,quantity real,net real,fees real,reason text,primary key(agent,opened));
-        create table if not exists history(t integer primary key,equity real not null);""")
+        create table if not exists history(t integer primary key,equity real not null);
+        create table if not exists tournament(month text primary key,payload text not null);
+        create table if not exists shadow_hypotheses(id text primary key,observations integer not null);
+        create index if not exists fills_closed_agent on fills(closed,agent);""")
         with self.db:
             self.db.execute("insert or ignore into meta values ('epoch',?)",(uuid.uuid4().hex,))
         self.epoch=self.db.execute("select value from meta where key='epoch'").fetchone()[0]
@@ -172,11 +178,41 @@ class Engine:
         self.events=self.db.execute("select count(*) from history").fetchone()[0]
         self.hist={m:deque(maxlen=120) for m in MARKETS}
         self.trade_history=deque(maxlen=100);self.last_trade_id=-1;self.forward_prints=0
+        self.tournament_month=None;self.tournament={}
+        self.shadow_counts=dict(self.db.execute("select id,observations from shadow_hypotheses"))
 
     def reset_signals(self):
         for h in self.hist.values():h.clear()
         self.trade_history.clear()
         for a in self.agents:a.pending_at=0
+
+    def monthly_tournament(self,month):
+        if self.tournament_month==month:return self.tournament
+        import calendar
+        from datetime import timedelta
+        saved=self.db.execute("select payload from tournament where month=?",(month,)).fetchone()
+        if saved:
+            self.tournament_month=month;self.tournament=json.loads(saved[0]);return self.tournament
+        current=datetime.fromisoformat(month+"-01T00:00:00+00:00")
+        previous=(current-timedelta(days=1)).strftime("%Y-%m")
+        start=int(datetime.fromisoformat(previous+"-01T00:00:00+00:00").timestamp())
+        end=int(current.timestamp())
+        count_days=self.db.execute("select count(distinct date(t,'unixepoch')) from history where t>=? and t<?",(start,end)).fetchone()[0]
+        # Candidate selection uses only closed trades in the preceding month.
+        # Require at least 20 observed UTC days (not uptime), 30 fills, and five
+        # separate trading days. Never backfill selection after seeing holdout.
+        coverage_ok=count_days>=20
+        stats=self.db.execute("select agent,count(*),sum(net),count(distinct date(closed,'unixepoch')) from fills where closed>=? and closed<? group by agent",(start,end)).fetchall()
+        selected=sorted(a for a,n,p,d in stats if coverage_ok and n>=30 and p>0 and d>=5)
+        old=self.db.execute("select payload from tournament where month=?",(previous,)).fetchone()
+        old_selected=set(json.loads(old[0]).get("selected",[])) if old else set()
+        passed=sorted(a for a,n,p,d in stats if coverage_ok and a in old_selected and n>=30 and p>0 and d>=5)
+        result={"month":month,"training_month":previous,"training_observed_days":count_days,"coverage_ok":coverage_ok,
+                "selected":selected,"passed_previous_holdout":passed,
+                "minimum_closed_trades":30,"minimum_trading_days":5,"minimum_observed_days":20,
+                "status":"frozen candidate cohort" if selected else "insufficient prior evidence","main_allocation":"not implemented; cash only"}
+        with self.db:self.db.execute("insert into tournament values (?,?)",(month,json.dumps(result)))
+        self.tournament_month=month;self.tournament=result;return result
 
     def process(self,t,quotes,trades=(),feed_error=""):
         if t<=self.last: return None
@@ -189,6 +225,8 @@ class Engine:
         fresh=list({x.id:x for x in fresh}.values())
         h["trade_previous"]=[x for x in self.trade_history if t-x.timestamp<=60]
         h["trade_new"]=fresh
+        prepare_research(h)
+        shadow_hits=[s.id for s in SHADOW_REGISTRY if s.signal(h,s.market)]
         fills=[]
         # Stage state separately: transaction failure cannot advance memory/accounting.
         working=[Agent(**asdict(a)) for a in self.agents]
@@ -202,30 +240,41 @@ class Engine:
                 self.db.executemany("insert into fills values (?,?,?,?,?,?,?,?,?,?,?,?)",fills)
                 self.db.executemany("insert or replace into agents values (?,?)",[(a.id,json.dumps(asdict(a),allow_nan=False)) for a in working])
                 self.db.execute("insert into history values (?,?)",(t,equity))
+                self.db.executemany("insert into shadow_hypotheses values (?,1) on conflict(id) do update set observations=observations+1",[(x,) for x in shadow_hits])
         except Exception:
             self.reset_signals()
             raise
         self.agents=working;self.last=t;self.events+=1
+        for x in shadow_hits:self.shadow_counts[x]=self.shadow_counts.get(x,0)+1
         if fresh:
             self.last_trade_id=fresh[-1].id;self.forward_prints+=len(fresh);self.trade_history.extend(fresh)
         month=datetime.fromtimestamp(t,timezone.utc).strftime("%Y-%m")
         begin=int(datetime.fromisoformat(month+"-01T00:00:00+00:00").timestamp())
+        tournament=self.monthly_tournament(month)
         monthly=dict(self.db.execute("select agent,sum(net) from fills where closed>=? group by agent",(begin,)))
         rows=[]
         for a in working:
             s=BY_ID[a.family]
             rows.append(dict(asdict(a),market=s.market,hypothesis=s.hypothesis,data_requirements=s.data,
                              entry_rule=s.entry,exit_rule=s.exit,hold=s.hold_seconds,stop=s.stop,target=s.target,stop_basis="midquote adverse move",target_basis="estimated net return",
-                             status="implemented",equity=a.equity(quotes[s.market]),monthly_realized=monthly.get(a.id,0.)))
-        # Explicit dormant slots, not falsely counted as distinct strategies or trading agents.
+                             status="implemented",strategy_kind=s.kind,base_id=s.base_id or s.id,conditions=list(s.conditions),
+                             competition_score=a.realized/(a.trades+20),evidence_status="sample ready" if a.trades>=20 else "collecting evidence",
+                             holdout_status="holdout passed" if a.id in tournament["passed_previous_holdout"] else "frozen holdout" if a.id in tournament["selected"] else "research",
+                             equity=a.equity(quotes[s.market]),monthly_realized=monthly.get(a.id,0.)))
+        # Rank by closed, fee-adjusted P&L per trade with shrinkage toward zero.
+        # A score improves only through actual results; sparse / untested agents
+        # are separated from the evidence-qualified leaderboard.
+        ordered=sorted(rows,key=lambda x:(x["trades"]>=20,x["competition_score"],x["realized"],-x["id"]),reverse=True)
+        for rank,row in enumerate(ordered,1):row["competition_rank"]=rank
+        # Explicit dormant slots if registry size ever falls below CAPACITY.
         rows.extend(dict(id=i,family="unimplemented",status="reserved",market="-",cash=START,equity=START,qty=0.,trades=0,fees=0.,drawdown=0.,monthly_realized=0.) for i in range(len(rows),CAPACITY))
         report=dict(mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
             timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
-            implemented_strategies=len(working),reserved_agents=idle,evaluated_agents=len(working),
+            implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=len(working),markets=list(MARKETS),tournament=tournament,competition_evidence_ready=sum(a.trades>=20 for a in working),shadow_candidates=len(SHADOW_REGISTRY),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted(SHADOW_REGISTRY,key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["realized"],trades=x["trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
             forward_active_agents=sum(a.entries>0 for a in working) if self.mode=="public_quote_forward_paper" else 0,
             closed_strategy_count=sum(a.trades>0 for a in working),
-            strategy_count_target=CAPACITY,research_equity=equity,main_equity=START,validated_agents=0,
-            main_status="cash only — no validated candidates",events=self.events,
+            strategy_count_target=CAPACITY,research_equity=equity,main_equity=START,validated_agents=len(tournament["passed_previous_holdout"]),
+            main_status="cash only — allocation not implemented",events=self.events,
             closed_trades=sum(a.trades for a in working),open_positions=sum(bool(a.qty) for a in working),
             total_fees=sum(a.fees for a in working),signals=sum(a.signals for a in working),rejected_entries=sum(a.rejected_entries for a in working),spread_blocks=sum(a.spread_blocks for a in working),forward_trade_prints=self.forward_prints,trade_feed_error=feed_error,leaderboard=rows,
             equity_history=[dict(t=s,equity=e) for s,e in self.db.execute("select * from history order by t desc limit 500").fetchall()[::-1]],

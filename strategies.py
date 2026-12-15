@@ -5,9 +5,11 @@ uses only quotes received at or before the signal. No claim of profitable alpha.
 """
 from dataclasses import dataclass
 from statistics import median
+from itertools import combinations,product
 from typing import Callable
 
-BTC, ETH = "BTC/GBP", "ETH/GBP"
+BTC, ETH, SOL, XRP, ADA, DOT = "BTC/GBP", "ETH/GBP", "SOL/GBP", "XRP/GBP", "ADA/GBP", "DOT/GBP"
+MARKETS=(BTC,ETH,SOL,XRP,ADA,DOT)
 
 @dataclass(frozen=True)
 class Quote:
@@ -51,6 +53,9 @@ class Strategy:
     stop: float
     target: float
     max_fraction: float = .1
+    kind: str = "base"
+    base_id: str = ""
+    conditions: tuple = ()
 
 
 def rising_quotes(h, m):
@@ -189,7 +194,71 @@ def resumed_sell_pressure(h,m,e):
     new,_=flow_parts(h)
     return len(new)>=3 and all(x.side=="s" for x in new[-3:]) and new[-1].price<new[-3].price
 
-REGISTRY=(
+def returns(h,n):
+    if any(len(h.get(m,[]))<n+1 for m in MARKETS):return {}
+    return {m:h[m][-1].mid/h[m][-n-1].mid-1 for m in MARKETS}
+
+def breadth_lag(h,m):
+    r=returns(h,3)
+    return bool(r and sum(v>.0005 for k,v in r.items() if k!=m)>=4 and -.001<r[m]<.0002)
+
+def rank_rotation(h,m):
+    new=returns(h,3)
+    if not new or any(len(h[x])<7 for x in MARKETS):return False
+    old={x:h[x][-4].mid/h[x][-7].mid-1 for x in MARKETS}
+    return old[m]<median(old.values()) and new[m]==max(new.values()) and new[m]>.0004 and abs(new[BTC])<.001
+
+def dispersion_converges(h,m):
+    r=returns(h,3)
+    if not r or any(len(h[x])<7 for x in MARKETS):return False
+    prior={x:h[x][-4].mid/h[x][-7].mid-1 for x in MARKETS}
+    return prior[m]<median(prior.values())-.001 and r[m]>median(r.values()) and max(r.values())-min(r.values()) < max(prior.values())-min(prior.values())
+
+def defensive_strength(h,m):
+    r=returns(h,4)
+    return bool(r and sum(v<-.0004 for k,v in r.items() if k!=m)>=4 and r[m]>.0003)
+
+def vwap_reclaim(h,m):
+    new,prior=flow_parts(h)
+    if len(prior)<10 or len(new)<2:return False
+    prior=prior[-20:]
+    vwap=sum(x.price*x.size for x in prior)/sum(x.size for x in prior)
+    return prior[-1].price<vwap and new[0].price<=vwap<new[-1].price
+
+def small_buy_barrage(h,m):
+    new,_=flow_parts(h)
+    if len(new)<5:return False
+    buys=[x for x in new if x.side=="b"]
+    return len(buys)/len(new)>=.8 and sum(x.size for x in buys)<.5*sum(x.size for x in new) and new[-1].price>new[0].price
+
+def price_acceptance(h,m):
+    new,p=flow_parts(h)
+    if len(p)<5 or not new:return False
+    tail=p[-5:];level=tail[-1].price
+    return all(x.price==level for x in tail) and {x.side for x in tail}=={"b","s"} and new[-1].price>level
+
+def bid_refill(h,m):
+    q=h[m]
+    if len(q)<3:return False
+    a,b,c=q[-3:]
+    return a.bid==b.bid==c.bid and b.bid_size<a.bid_size*.5 and c.bid_size>max(2*b.bid_size,a.bid_size) and c.ask_size<=b.ask_size
+
+def breadth_fades(h,m,e):
+    r=returns(h,3)
+    return bool(r and sum(v<0 for v in r.values())>=4)
+def rank_fades(h,m,e):
+    r=returns(h,3)
+    return bool(r and r[m]<median(r.values()))
+def spread_shock_again(h,m,e):
+    r=returns(h,3)
+    return bool(r and r[m]<min(r[x] for x in MARKETS if x!=m))
+def vwap_lost(h,m,e):
+    new,p=flow_parts(h)
+    if not new or len(p)<10:return False
+    p=p[-20:]
+    return new[-1].price<sum(x.price*x.size for x in p)/sum(x.size for x in p)
+
+BASE_REGISTRY=(
     Strategy("quote-drift",BTC,"Repeated upward repricing may persist.","4 midquotes","3 successive increases and >10 bp cumulative drift","Down tick below entry or risk/time cap",rising_quotes,last_down,60,.006,.015),
     Strategy("sell-exhaustion",ETH,"A sharp sell impulse followed by a new low and bounce may exhaust sellers.","4 midquotes","Drop >30 bp, lower quote, then rebound >5 bp","Fresh low or risk/time cap",exhaustion,new_low,120,.008,.018),
     Strategy("range-break",BTC,"A breach of the observed range may attract continuation.","21 midquotes","Mid > prior 20-quote high +10 bp","Back below rolling range median or risk/time cap",range_break,back_in_range,180,.008,.02),
@@ -203,6 +272,135 @@ REGISTRY=(
     Strategy("usd-buy-flow",BTC,"Persistent signed buying in the liquid BTC/USD market may lead BTC/GBP repricing.","Fresh BTC/USD public executions and BTC/GBP quotes","At least 4 new prints, buy volume share >72%, rising execution price","Sell volume share >70% or risk/time cap",taker_flow,sell_flow,90,.007,.015),
     Strategy("usd-block-follow",BTC,"Unusually large BTC/USD buy executions may reveal demand not represented by typical prints.","Fresh BTC/USD executions plus 12 prior prints","Buy print exceeds 8x prior median and 0.01 BTC with no subsequent rejection in batch","Executed price falls below last 5 prior prints or risk/time cap",block_follow,block_rejected,150,.008,.018),
     Strategy("usd-sell-absorption",BTC,"A sell-dominated execution sequence that is reclaimed by new buys may indicate absorption.","Fresh BTC/USD executions and 5 prior prints","Prior sell volume >75%, new prints reclaim prior high with a buy","Three consecutive falling sell executions or risk/time cap",sell_absorption,resumed_sell_pressure,120,.008,.018),
+    Strategy("broad-market-thrust",SOL,"A broad advance may precede a lagging SOL repricing.","Six synchronized GBP market quotes","Four other markets rise while SOL is flat or slightly down","Broad market reverses or risk/time cap",breadth_lag,breadth_fades,120,.008,.018),
+    Strategy("cross-sectional-rotation",XRP,"A laggard becoming the relative leader can indicate rotation rather than a market-wide rally.","Six market returns in consecutive windows","Prior below-median XRP return, then best return while BTC stable","Relative rank drops below median or risk/time cap",rank_rotation,rank_fades,150,.009,.02),
+    Strategy("dispersion-convergence",ADA,"Contraction in cross-market dispersion may be accompanied by recovery in previously weak ADA.","Six market returns in consecutive windows","ADA was unusually weak, now above median as return dispersion narrows","ADA becomes weakest again or risk/time cap",dispersion_converges,spread_shock_again,180,.01,.02),
+    Strategy("defensive-relative-strength",DOT,"Resilience during a broad decline may indicate demand specific to DOT.","Six synchronized market returns","Four other markets decline and DOT rises","Relative strength lost or risk/time cap",defensive_strength,rank_fades,180,.009,.018),
+    Strategy("execution-vwap-reclaim",BTC,"Reclaim of recent USD traded-volume weighted price may signal a shift in accepted value.","Fresh BTC/USD prints and recent traded VWAP","Prior and first new prints below VWAP, final new print above","Price below recent traded VWAP or risk/time cap",vwap_reclaim,vwap_lost,120,.008,.018),
+    Strategy("small-buy-barrage",BTC,"Many small buys can move the clearing price despite larger sell notional.","Fresh BTC/USD transaction count and volume","At least five prints, >=80% buys by count but <50% by size, price rising","Sell volume domination or risk/time cap",small_buy_barrage,sell_flow,90,.007,.015),
+    Strategy("two-sided-price-acceptance",BTC,"Repeated executions by both sides at one price followed by an upward break may signal repricing.","Prior five BTC/USD prints and fresh executions","Five prior prints at same price on both sides, then price breaks up","Price rejected below earlier execution range or risk/time cap",price_acceptance,block_rejected,100,.007,.015),
+    Strategy("bid-liquidity-refill",ETH,"A depleted bid which rapidly refills without repricing may indicate replenished demand.","Three ETH/GBP best bid/ask size snapshots","Bid size falls below half then refills above original at unchanged bid; asks do not grow","Bid retreats or risk/time cap",bid_refill,bid_retreats,90,.007,.015),
 )
+
+# Regimes are distinct observable economic conditions, not alternate parameter
+# values. Generated challengers deliberately test conditional versions of base
+# mechanisms. They are NOT claimed to be 1,000 independent economic mechanisms.
+GATE_LABELS={
+ "trend:up":"local directional drift up","trend:down":"local directional drift down",
+ "vol:expanding":"realized movement expanding","vol:contracting":"realized movement contracting",
+ "spread:narrow":"spread unusually narrow","spread:wide":"spread unusually wide (under execution cap)",
+ "depth:build":"displayed liquidity building","depth:withdraw":"displayed liquidity withdrawing",
+ "skew:bid":"bid-dominant queue","skew:ask":"ask-dominant queue",
+ "breadth:up":"majority of six markets advancing","breadth:down":"majority of six markets declining",
+ "flow:buy":"fresh USD executed buy volume dominant","flow:sell":"fresh USD executed sell volume dominant",
+ "activity:burst":"fresh print rate elevated","activity:quiet":"fresh print rate subdued",
+ "relative:strong":"market return above cross-market median","relative:weak":"market return below cross-market median",
+}
+GATE_DIMENSIONS=tuple(dict.fromkeys(x.split(":")[0] for x in GATE_LABELS))
+# Exclude obvious self-confirmations and contradictions; deeper empirical
+# correlation review is a separate research task, not inferred from IDs.
+EXCLUDES={
+ "quote-drift":{"trend"},"sell-exhaustion":{"trend"},"range-break":{"trend"},"failed-down-break":{"trend"},
+ "queue-imbalance":{"skew"},"ask-queue-depletion":{"depth","skew"},"spread-shock-recovery":{"spread","trend"},
+ "btc-leads-eth":{"relative","breadth"},"eth-relative-reversion":{"relative"},"bid-led-reprice":{"spread","trend"},
+ "usd-buy-flow":{"flow"},"usd-block-follow":{"flow"},"usd-sell-absorption":{"flow"},
+ "broad-market-thrust":{"breadth","relative"},"cross-sectional-rotation":{"relative"},"dispersion-convergence":{"relative"},
+ "defensive-relative-strength":{"breadth","relative"},"execution-vwap-reclaim":{"flow"},
+ "small-buy-barrage":{"flow"},"two-sided-price-acceptance":{"activity"},"bid-liquidity-refill":{"depth","skew"},
+}
+
+def context_states(h,m):
+    states=set();q=h.get(m,[])
+    if len(q)>=5:
+        drift=q[-1].mid/q[-5].mid-1
+        if drift>0:states.add("trend:up")
+        if drift<0:states.add("trend:down")
+        depth=q[-1].bid_size+q[-1].ask_size;old=q[-5].bid_size+q[-5].ask_size
+        if old and depth>old*1.2:states.add("depth:build")
+        if old and depth<old*.8:states.add("depth:withdraw")
+    if q:
+        if q[-1].imbalance>.2:states.add("skew:bid")
+        if q[-1].imbalance<-.2:states.add("skew:ask")
+    if len(q)>=13:
+        normal=median(x.spread for x in q[-13:-1])
+        if normal and q[-1].spread<normal*.8:states.add("spread:narrow")
+        if normal and normal*1.2<q[-1].spread<.003:states.add("spread:wide")
+        rr=[abs(b.mid/a.mid-1) for a,b in zip(q[-13:-1],q[-12:])]
+        past=median(rr[:-4]);recent=median(rr[-4:])
+        if recent>past*1.5 and recent>0:states.add("vol:expanding")
+        if past>0 and recent<past*.65:states.add("vol:contracting")
+    r=returns(h,3)
+    if r:
+        if sum(v>0 for v in r.values())>=4:states.add("breadth:up")
+        if sum(v<0 for v in r.values())>=4:states.add("breadth:down")
+        center=median(r.values())
+        if r[m]>center:states.add("relative:strong")
+        if r[m]<center:states.add("relative:weak")
+    new,prior=flow_parts(h)
+    if new:
+        total=sum(x.size for x in new);buy=sum(x.size for x in new if x.side=="b")
+        if total and buy/total>.6:states.add("flow:buy")
+        if total and buy/total<.4:states.add("flow:sell")
+        if len(new)>=12:states.add("activity:burst")
+        if 1<=len(new)<=3:states.add("activity:quiet")
+    return frozenset(states)
+
+def prepare_research(h):
+    h["research_signals"]={s.id:bool(s.signal(h,s.market)) for s in BASE_REGISTRY}
+    h["research_context"]={m:context_states(h,m) for m in MARKETS}
+
+def make_challenger(base,conditions):
+    conditions=tuple(conditions)
+    def signal(h,m):
+        cache=h.get("research_signals")
+        event=cache[base.id] if cache is not None else base.signal(h,m)
+        if not event:return False
+        regimes=h.get("research_context")
+        return all(c in (regimes[m] if regimes is not None else context_states(h,m)) for c in conditions)
+    def exit_rule(h,m,e):
+        # Invalidate only on the base event's exit or when the opposite state of
+        # an originally required context becomes observable (not missing data).
+        regimes=h.get("research_context")
+        states=regimes[m] if regimes is not None else context_states(h,m)
+        dimensions={c.split(":")[0] for c in conditions}
+        contradicts=any(x.split(":")[0] in dimensions and x not in conditions for x in states)
+        return contradicts or base.invalidated(h,m,e)
+    semantics=" and ".join(GATE_LABELS[c] for c in conditions)
+    name=base.id+"__"+"__".join(c.replace(":","-") for c in conditions)
+    return Strategy(name,base.market,base.hypothesis+" Conditional hypothesis: "+semantics+" may change net expectancy.",
+        base.data+"; "+semantics,base.entry+" AND "+semantics,
+        base.exit+" OR a required context reverses",signal,exit_rule,base.hold_seconds,base.stop,base.target,
+        base.max_fraction,"conditional",base.id,conditions)
+
+def generate_challengers(limit):
+    # Round-robin by parent event, first single contexts then pairs then triples.
+    # Do not create variants by changing numeric thresholds, markets or holds.
+    out=[]
+    for n in (1,2,3):
+        pools=[]
+        for base in BASE_REGISTRY:
+            dims=[d for d in GATE_DIMENSIONS if d not in EXCLUDES[base.id]]
+            combos=[]
+            for ds in combinations(dims,n):
+                combos.extend(product(*(tuple(k for k in GATE_LABELS if k.split(":")[0]==d) for d in ds)))
+            pools.append(iter(combos))
+        while len(out)<limit:
+            before=len(out)
+            for base,pool in zip(BASE_REGISTRY,pools):
+                try:conditions=next(pool)
+                except StopIteration:continue
+                out.append(make_challenger(base,conditions))
+                if len(out)>=limit:return tuple(out)
+            if len(out)==before:break
+    return tuple(out)
+
+_CANDIDATES=generate_challengers(1000-len(BASE_REGISTRY)+256)
+REGISTRY=BASE_REGISTRY+_CANDIDATES[:1000-len(BASE_REGISTRY)]
+# A separate watchlist evaluates candidate event/context observations without
+# assigning capital or claiming that frequency predicts profitability.
+SHADOW_REGISTRY=_CANDIDATES[1000-len(BASE_REGISTRY):]
+assert len(SHADOW_REGISTRY)==256
 BY_ID={s.id:s for s in REGISTRY}
-assert len(BY_ID)==len(REGISTRY)==len({s.signal for s in REGISTRY})
+assert len(REGISTRY)==len(BY_ID)==1000
+assert len({(s.base_id or s.id,s.conditions) for s in REGISTRY})==1000
+
