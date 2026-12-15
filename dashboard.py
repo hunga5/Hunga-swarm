@@ -12,4 +12,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path=='/': body=(ROOT/'dashboard.html').read_bytes(); kind='text/html; charset=utf-8'
         else: self.send_error(404); return
         self.send_response(200); self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body)
-if __name__=='__main__': ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler).serve_forever()
+if __name__=='__main__':
+    from threading import Thread
+    from cloud_engine import run
+    Thread(target=run,args=(ROOT,),daemon=True).start()
+    ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler).serve_forever()
