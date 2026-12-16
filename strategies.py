@@ -412,3 +412,81 @@ assert len(EVOLUTION_POOL)>=len(SHADOW_REGISTRY)
 assert [x.id for x in EVOLUTION_POOL[:len(SHADOW_REGISTRY)]]==[x.id for x in SHADOW_REGISTRY]
 ALL_BY_ID={**BY_ID,**{s.id:s for s in EVOLUTION_POOL}}
 PROBE_ID={s.id:-i-1 for i,s in enumerate(EVOLUTION_POOL)}
+
+# Structurally different research candidates, not additional conditional variants.
+# These run only in the wide observation path and have a longer explicit horizon.
+def parity_entry(h,m):
+    gaps=h.get("parity",[])
+    return len(gaps)>=3 and all(x is not None and x>.012 for x in gaps[-3:]) and gaps[-1]<gaps[-2]
+def parity_exit(h,m,e):
+    g=h.get("parity",[])
+    return bool(g and (g[-1] is None or g[-1]<=.001))
+
+def beta_residual(h,m):
+    # Estimate local beta on prior 24 synchronized returns, then evaluate
+    # a separate two-observation cumulative residual. BTC never predicts itself.
+    pairs=h.get("beta_pairs",[])
+    if len(pairs)<27:return None
+    from statistics import mean,stdev
+    ys=[b[0]/a[0]-1 for a,b in zip(pairs[-27:-1],pairs[-26:])]
+    xs=[b[1]/a[1]-1 for a,b in zip(pairs[-27:-1],pairs[-26:])]
+    x0,y0=mean(xs[:-2]),mean(ys[:-2])
+    den=sum((x-x0)**2 for x in xs[:-2])
+    if den<1e-8:return None
+    beta=sum((x-x0)*(y-y0) for x,y in zip(xs[:-2],ys[:-2]))/den
+    errors=[y-y0-beta*(x-x0) for x,y in zip(xs[:-2],ys[:-2])]
+    scale=stdev(errors)
+    r=[y-y0-beta*(x-x0) for x,y in zip(xs[-2:],ys[-2:])]
+    return r,scale
+def residual_entry(h,m):
+    v=beta_residual(h,m)
+    return bool(v and v[0][0]<-max(.012,3*v[1]) and 0<v[0][1]<-v[0][0]*.6)
+def residual_exit(h,m,e):
+    v=beta_residual(h,m)
+    return bool(v and (sum(v[0])>=0 or v[0][-1]<-.008))
+
+def dormant_quote_entry(h,m):
+    # Three consecutive ticker intervals without executed trades. A downward
+    # quote repricing is not confirmed by executions; activity then resumes.
+    q=h[m];n=h.get("transaction_deltas",[])
+    return (len(q)>=5 and len(n)>=4 and n[-4:-1]==[0,0,0] and n[-1] is not None and n[-1]>0
+            and q[-2].mid/q[-5].mid-1<-.018 and q[-1].mid/q[-2].mid-1>.002)
+def dormant_quote_exit(h,m,e):
+    return bool(h[m] and h[m][-1].mid/e-1<-.012)
+
+def asymmetric_impact(h,m):
+    q=h[m];v=h.get("volume_deltas",[])
+    if len(q)<13 or len(v)<12 or any(x is None or x<=0 for x in v[-12:]):return False
+    rr=[b.mid/a.mid-1 for a,b in zip(q[-13:-1],q[-12:])]
+    impact=[r/volume for r,volume in zip(rr,v[-12:])]
+    up=[x for x in impact if x>0];down=[-x for x in impact if x<0]
+    return (len(up)>=3 and len(down)>=3 and median(up)>3*median(down)
+            and sum(rr)>.012 and rr[-1]>0)
+def asymmetric_exit(h,m,e):
+    q=h[m]
+    return len(q)>=4 and q[-1].mid/q[-4].mid-1<-.008
+
+STRUCTURAL_REGISTRY=(
+    Strategy("cross-fiat-parity-dislocation",BTC,
+        "A persistent executable converted discount to an alternate quote currency may close as traders arbitrage parity.",
+        "Same-snapshot GBP-converted bid/ask and alternate fiat pair; three observations",
+        "Alternate normalized bid exceeds preferred ask by >1.2% three times, discount begins narrowing",
+        "Discount closes/disappears, hard risk or 30-minute time cap",parity_entry,parity_exit,1800,.02,.03),
+    Strategy("dynamic-beta-residual-recovery",BTC,
+        "An asset-specific negative innovation after removing fitted BTC exposure may partially reverse.",
+        "27 aligned asset/BTC wide midquote observations; fit on preceding 24 returns",
+        "Negative residual exceeds 1.2% and 3 historical residual SD, then partially recovers",
+        "Recent residual recovers or deteriorates, hard risk or 45-minute cap",residual_entry,residual_exit,2700,.025,.035),
+    Strategy("unexecuted-quote-displacement",BTC,
+        "Downward quotes unsupported by executions during a trade drought may overstate clearing-price pressure.",
+        "Same-pair cumulative UTC-day execution count and five quotes; four contiguous deltas",
+        "Three zero-print intervals with >1.8% downward repricing, then trades resume and quote rises",
+        "Further adverse move, hard risk or 30-minute cap",dormant_quote_entry,dormant_quote_exit,1800,.02,.03),
+    Strategy("asymmetric-realized-price-impact",BTC,
+        "Upward price impact per executed unit relative to downward impact may indicate asymmetric liquidity resilience.",
+        "13 normalized quotes and 12 positive contiguous native executed-volume deltas",
+        "At least three up/down moves; median positive impact >3x negative, cumulative move >1.2%",
+        "Renewed 3-observation downward pressure, hard risk or 60-minute cap",asymmetric_impact,asymmetric_exit,3600,.025,.04),
+)
+ALL_BY_ID.update({s.id:s for s in STRUCTURAL_REGISTRY})
+PROBE_ID.update({s.id:-len(EVOLUTION_POOL)-i-1 for i,s in enumerate(STRUCTURAL_REGISTRY)})

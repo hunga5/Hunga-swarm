@@ -4,7 +4,8 @@ from pathlib import Path
 from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass, asdict
-from strategies import BTC, ETH, SOL, XRP, ADA, DOT, MARKETS, Quote, Trade, REGISTRY, BASE_REGISTRY, SHADOW_REGISTRY, BY_ID, ALL_BY_ID, EVOLUTION_POOL, PROBE_ID, prepare_research
+from strategies import BTC, ETH, SOL, XRP, ADA, DOT, MARKETS, Quote, Trade, REGISTRY, BASE_REGISTRY, STRUCTURAL_REGISTRY, SHADOW_REGISTRY, BY_ID, ALL_BY_ID, EVOLUTION_POOL, PROBE_ID, prepare_research
+from passive_benchmark import SCHEMA as PASSIVE_SCHEMA, start as passive_start, due_exits as passive_exits, summary as passive_summary
 from cost_gate import SCHEMA as COST_SCHEMA, estimates as cost_estimates, decide as cost_decide, COLD_COST_MAX, MARGIN
 from probe_learning import SCHEMA as PROBE_SCHEMA, advance as probe_advance, validated_decide, balanced_probes, WINDOW as PROBE_WINDOW
 from opportunity_clusters import group_fills, diversity_score, cluster_expectancy
@@ -16,7 +17,7 @@ SLIP=.0003
 START=500.
 CAPACITY=1000
 MAX_GAP=20
-RELEASE="evolution-v5-dev6"
+RELEASE="evolution-v5-dev7"
 LIMITATIONS=[
     "V5: compatible local-quote programs route over fresh online GBP/USD/EUR spot pairs; other programs retain their original market dependencies. No cost-qualified candidates or proven positive expectancy.",
     "Fast Kraken REST quotes for six GBP pairs plus 30-second wide survey snapshots; quote timestamps are local receipt. One preferred supported fiat pair per asset; same-snapshot FX only.",
@@ -26,7 +27,7 @@ LIMITATIONS=[
     "Assumed 0.4% taker fee and 0.03% additional slippage per side, plus quoted spread; not guaranteed live costs.",
     "Top-of-book displayed size is a cap, not a guarantee of fill. Agents do not compete for simulated liquidity.",
     "Free Render hosting can sleep; SQLite and reports are ephemeral and may reset on restart/redeploy.",
-    "21 manually defined mechanisms and 979 distinct conditional challenger programs. Conditioned variants may overlap economically; structural uniqueness is not proof of independence or profitability.",
+    "Funded registry has manually defined base rules and conditional challengers. Conditioned variants may overlap economically; structural uniqueness is not proof of independence or profitability.",
     "256 probes test a finite generated search space. Expanded promotions remain paused pending matched-market holdout; probe gains never transfer to funded slots.",
     "Tournament scores use net realized returns shrunk toward zero. Minimum evidence gates and monthly chronological holdout are research heuristics, not proof of statistical significance. The main portfolio stays in cash until a separate allocation implementation.",
 ]
@@ -241,12 +242,13 @@ class Agent:
         return fill
 
 class Engine:
-    def __init__(self,root,mode="public_quote_forward_paper",expanded=False,cost_screen=False,probe_validation=False):
+    def __init__(self,root,mode="public_quote_forward_paper",expanded=False,cost_screen=False,probe_validation=False,structural=False):
+        if structural and not (expanded and cost_screen and probe_validation):raise ValueError("Structural experiment requires expanded probe validation")
         if mode not in ("public_quote_forward_paper","synthetic_test"): raise ValueError("Invalid mode")
-        self.root=Path(root);self.mode=mode;self.expanded=expanded;self.router=Router();self.cost_screen=cost_screen;self.probe_validation=probe_validation;self.probe_learning={};self.forecasts={};self.forecast_at=None;self.cluster_report=None
+        self.root=Path(root);self.mode=mode;self.expanded=expanded;self.structural=structural;self.router=Router(structural);self.cost_screen=cost_screen;self.probe_validation=probe_validation;self.probe_learning={};self.forecasts={};self.forecast_at=None;self.cluster_report=None
         # Separate DB to avoid mixing legacy four-family experiments with new cohort.
         # Preserve existing cloud.sqlite if it survives the deploy.
-        self.db=sqlite3.connect(self.root/(("hypotheses-v5-probe.sqlite" if mode=="public_quote_forward_paper" else "synthetic-probe.sqlite") if probe_validation else ("hypotheses-v5-cost.sqlite" if mode=="public_quote_forward_paper" else "synthetic-cost.sqlite") if cost_screen else (("hypotheses-v5-wide.sqlite" if expanded else "hypotheses-v5.sqlite") if mode=="public_quote_forward_paper" else ("synthetic-wide.sqlite" if expanded else "synthetic.sqlite"))))
+        self.db=sqlite3.connect(self.root/(("hypotheses-v5-structural.sqlite" if mode=="public_quote_forward_paper" else "synthetic-structural.sqlite") if structural else ("hypotheses-v5-probe.sqlite" if mode=="public_quote_forward_paper" else "synthetic-probe.sqlite") if probe_validation else ("hypotheses-v5-cost.sqlite" if mode=="public_quote_forward_paper" else "synthetic-cost.sqlite") if cost_screen else (("hypotheses-v5-wide.sqlite" if expanded else "hypotheses-v5.sqlite") if mode=="public_quote_forward_paper" else ("synthetic-wide.sqlite" if expanded else "synthetic.sqlite"))))
         self.db.executescript("""create table if not exists meta(key text primary key,value text);
         create table if not exists agents(id integer primary key,payload text not null);
         create table if not exists fills(agent integer,strategy text,market text,signal_at integer,opened integer,closed integer,entry real,exit real,quantity real,net real,fees real,reason text,primary key(agent,opened));
@@ -256,16 +258,19 @@ class Engine:
         create index if not exists fills_closed_agent on fills(closed,agent);
         create table if not exists entry_gates(scope text,parent text,market text,t integer,primary key(scope,parent,market));
         create table if not exists wide_activity(market text primary key,symbol text,evaluations integer,last_eval integer,entries integer,closed integer);
+        create table if not exists structural_probe_activity(strategy text,market text,evaluations integer,entries integer,primary key(strategy,market));
         create table if not exists wide_fill_context(agent integer,opened integer,entry_payload text,exit_payload text,primary key(agent,opened));""")
         self.db.executescript(EVOLUTION_SCHEMA)
         self.db.executescript(COST_SCHEMA)
         self.db.executescript(PROBE_SCHEMA)
+        self.db.executescript(PASSIVE_SCHEMA)
         with self.db:
             self.db.execute("insert or ignore into meta values ('epoch',?)",(uuid.uuid4().hex,))
         self.epoch=self.db.execute("select value from meta where key='epoch'").fetchone()[0]
         saved={a.id:a for p, in self.db.execute("select payload from agents") for a in [Agent(**json.loads(p))]}
         self.agents=[]
-        for i,s in enumerate(REGISTRY):
+        self.funded_registry=REGISTRY[:-len(STRUCTURAL_REGISTRY)]+STRUCTURAL_REGISTRY if structural else REGISTRY
+        for i,s in enumerate(self.funded_registry):
             a=saved.get(i,Agent(i,s.id))
             if a.family!=s.id:
                 prior=self.db.execute("select new_strategy from evolution_promotions where slot=? order by at desc limit 1",(i,)).fetchone()
@@ -278,18 +283,21 @@ class Engine:
         with self.db:
             if not self.db.execute("select count(*) from evolution_probes").fetchone()[0]:
                 self.db.executemany("insert into evolution_probes values (?,?,1)",
-                    [(s.id,json.dumps(asdict(self.make_probe(s)))) for s in (balanced_probes(EVOLUTION_POOL,len(SHADOW_REGISTRY)) if probe_validation else SHADOW_REGISTRY)])
+                    [(s.id,json.dumps(asdict(self.make_probe(s)))) for s in ((list(STRUCTURAL_REGISTRY)+balanced_probes(EVOLUTION_POOL,len(SHADOW_REGISTRY)-len(STRUCTURAL_REGISTRY))) if structural else balanced_probes(EVOLUTION_POOL,len(SHADOW_REGISTRY)) if probe_validation else SHADOW_REGISTRY)])
         for strategy,payload in self.db.execute("select strategy,payload from evolution_probes where active=1"):
             a=Agent(**json.loads(payload));a.pending_at=0;a.pending_mid=0.
             if a.family!=strategy or PROBE_ID.get(strategy)!=a.id:raise ValueError("Invalid probe ledger identity")
             self.probes.append(a)
-        if len(self.probes)!=len(SHADOW_REGISTRY) or len({a.family for a in self.agents+self.probes})!=len(self.agents)+len(self.probes):
+        funded_ids={a.family for a in self.agents};probe_ids={a.family for a in self.probes}
+        overlap={s.id for s in STRUCTURAL_REGISTRY} if structural else set()
+        if len(self.probes)!=len(SHADOW_REGISTRY) or len(funded_ids)!=len(self.agents) or len(probe_ids)!=len(self.probes) or funded_ids&probe_ids!=overlap:
             raise ValueError("Duplicate or missing funded/probe program")
         self.last=self.db.execute("select coalesce(max(t),0) from history").fetchone()[0]
         self.events=self.db.execute("select count(*) from history").fetchone()[0]
         self.hist={m:deque(maxlen=120) for m in MARKETS}
         self.trade_history=deque(maxlen=100);self.last_trade_id=-1;self.forward_prints=0
         self.tournament_month=None;self.tournament={}
+        self.structural_activity={(s,m):(n,k) for s,m,n,k in self.db.execute("select * from structural_probe_activity")}
         self.shadow_counts=dict(self.db.execute("select id,observations from shadow_hypotheses"))
         self.cooldowns={(scope,p,m):t for scope,p,m,t in self.db.execute("select * from entry_gates")}
         self.router.last=int(self.db.execute("select coalesce((select value from meta where key='wide_last'),0)").fetchone()[0])
@@ -337,7 +345,7 @@ class Engine:
         with self.db:self.db.execute("insert into tournament values (?,?)",(month,json.dumps(result)))
         self.tournament_month=month;self.tournament=result;return result
 
-    def routed_step(self,a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit,cost_rows,probe_rows):
+    def routed_step(self,a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit,cost_rows,probe_rows,baseline_starts,struct_activity):
         s=ALL_BY_ID[a.family];wide=self.expanded and portable(s)
         if wide:
             if not new_wide:
@@ -351,7 +359,10 @@ class Engine:
                     return validated_decide(row["quote"],row["fee_rate"],row["slippage"],(parent(s),"wide",row["fee_rate"]),self.probe_learning,scope=="probe",self.router.last)[0]
                 forecast=self.forecasts.get((parent(s),"wide",row["fee_rate"]))
                 return cost_decide(row["quote"],row["fee_rate"],row["slippage"],forecast,scope=="probe")[0]
-            m=self.router.market_for(s,a,scope,claimed,gates,eligible if self.cost_screen else None)
+            def priority(m):
+                n,k=self.structural_activity.get((s.id,m),(0,0))
+                return k,n
+            m=self.router.market_for(s,a,scope,claimed,gates,eligible if self.cost_screen else None,priority if self.structural and scope=="probe" and s in STRUCTURAL_REGISTRY else None)
             if m is None:
                 a.pending_at=0;a.pending_mid=0.;a.valuation_stale=bool(a.qty)
                 if a.qty and not a.exit_pending_at:a.exit_pending_at=t;a.exit_pending_reason="selected market unavailable"
@@ -380,6 +391,9 @@ class Engine:
             return allowed
         entry_mid=a.entry_mid
         f=a.step(ts,env,q,m,WIDE_GAP if wide else MAX_GAP,allow,ctx,guard if self.cost_screen else None)
+        if self.structural and scope=="probe" and s in STRUCTURAL_REGISTRY:
+            struct_activity.append((s.id,m,1,a.entries-entries))
+            if a.entries>entries:baseline_starts.append(passive_start(a,s.id,s.hold_seconds))
         if f and self.probe_validation and scope=="probe" and entry_mid>0 and a.signal_cost_move is not None:
             probe_rows.append((a.id,f[4],f[5],f[3],parent(s),key[2],cadence,a.fee_rate,q.mid/entry_mid-1,f[9]/(f[6]*f[8]),a.signal_cost_move))
         if f and self.cost_screen and entry_mid>0:
@@ -403,8 +417,8 @@ class Engine:
         h["trade_previous"]=[x for x in self.trade_history if t-x.timestamp<=60]
         h["trade_new"]=fresh
         prepare_research(h)
-        shadow_hits=[a.family for a in self.probes if ALL_BY_ID[a.family].signal(h,ALL_BY_ID[a.family].market)]
-        fills=[];probe_fills=[];activity=[];audit=[];cost_rows=[];probe_rows=[]
+        shadow_hits=[a.family for a in self.probes if not (self.structural and portable(ALL_BY_ID[a.family])) and ALL_BY_ID[a.family].signal(h,ALL_BY_ID[a.family].market)]
+        fills=[];probe_fills=[];activity=[];audit=[];cost_rows=[];probe_rows=[];baseline_starts=[];struct_activity=[]
         if self.probe_validation and self.probe_learning.get("window")!=t//PROBE_WINDOW*PROBE_WINDOW:
             self.probe_learning=probe_advance(self.db,t)
         if self.cost_screen and not self.probe_validation and (self.forecast_at is None or t-self.forecast_at>=30):
@@ -412,14 +426,19 @@ class Engine:
         working=[Agent(**asdict(a)) for a in self.agents]
         probes=[Agent(**asdict(a)) for a in self.probes]
         gates=dict(self.cooldowns);prior_wide=self.router.last
-        new_wide=self.router.ingest(broad_report,t,{a.market_key for a in working+probes if a.qty or a.pending_at}) if self.expanded else False
+        keep={a.market_key for a in working+probes if a.qty or a.pending_at}
+        if self.structural:keep.update(x[0] for x in self.db.execute("select distinct market_key from passive_benchmarks where closed is null"))
+        new_wide=self.router.ingest(broad_report,t,keep) if self.expanded else False
+        baseline_closes=passive_exits(self.db,self.router.rows,self.router.last) if self.structural and new_wide else []
         claimed={(scope,parent(ALL_BY_ID[a.family]),asset_for(a.market_symbol or ALL_BY_ID[a.family].market))
                  for scope,group in (("funded",working),("probe",probes)) for a in group if a.qty or a.pending_at}
         for scope,group,results in (("funded",working,fills),("probe",probes,probe_fills)):
             # Rotate priority; don't always award a correlated event to the lowest slot.
             offset=(t//2)%len(group)
             for a in group[offset:]+group[:offset] if self.expanded else group:
-                f=self.routed_step(a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit,cost_rows,probe_rows)
+                before_signals=a.signals
+                f=self.routed_step(a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit,cost_rows,probe_rows,baseline_starts,struct_activity)
+                if self.structural and scope=="probe" and portable(ALL_BY_ID[a.family]) and a.signals>before_signals:shadow_hits.append(a.family)
                 if f:results.append(f)
         idle=CAPACITY-len(working)
         def mark(a):
@@ -432,6 +451,9 @@ class Engine:
                 self.db.executemany("insert into probe_fills values (?,?,?,?,?,?,?,?,?,?,?,?)",probe_fills)
                 self.db.executemany("insert into cost_observations values (?,?,?,?,?,?,?,?,?,?)",cost_rows)
                 self.db.executemany("insert into probe_learning_samples values (?,?,?,?,?,?,?,?,?,?,?)",probe_rows)
+                self.db.executemany("insert into passive_benchmarks values (?,?,?,?,?,?,?,?,?,?,?,?,?)",baseline_starts)
+                self.db.executemany("update passive_benchmarks set closed=?,net=? where agent=? and opened=?",baseline_closes)
+                self.db.executemany("insert into structural_probe_activity values (?,?,?,?) on conflict(strategy,market) do update set evaluations=evaluations+excluded.evaluations,entries=entries+excluded.entries",struct_activity)
                 if self.expanded:
                     evolution={"nominations":[],"promotions":[],"dismissed":[],"status":"paused pending matched-market holdout"}
                     self.db.executemany("insert or replace into entry_gates values (?,?,?,?)",[(sc,p,m,ts) for (sc,p,m),ts in gates.items() if self.cooldowns.get((sc,p,m))!=ts])
@@ -444,10 +466,12 @@ class Engine:
                 self.db.executemany("insert or replace into agents values (?,?)",[(a.id,json.dumps(asdict(a),allow_nan=False)) for a in working])
                 self.db.executemany("insert into shadow_hypotheses values (?,1) on conflict(id) do update set observations=observations+1",[(x,) for x in shadow_hits])
         except Exception:
-            self.router=Router();self.router.last=prior_wide
+            self.router=Router(self.structural);self.router.last=prior_wide
             self.reset_signals(include_wide=True)
             raise
         self.agents=working;self.probes=probes;self.cooldowns=gates;self.last=t;self.events+=1
+        for s,m,n,k in struct_activity:
+            old=self.structural_activity.get((s,m),(0,0));self.structural_activity[(s,m)]=(old[0]+n,old[1]+k)
         for x in shadow_hits:self.shadow_counts[x]=self.shadow_counts.get(x,0)+1
         if fresh:
             self.last_trade_id=fresh[-1].id;self.forward_prints+=len(fresh);self.trade_history.extend(fresh)
@@ -508,9 +532,16 @@ class Engine:
             for k,v in cl.items():cross.setdefault(k[1:],[]).extend(v)
             self.cluster_report=dict(as_of=t,window_seconds=86400,truncated=truncated,diversity=diversity_score(cl),expectancy=cluster_expectancy(cl),cross_family_expectancy=cluster_expectancy(cross))
         cost_report=dict(enabled=self.cost_screen,cold_max_pct=100*COLD_COST_MAX,margin_pct=100*MARGIN,blocked=sum(a.cost_blocks for a in working),calibrated_groups=len(self.probe_learning.get("forecasts",{})) if self.probe_validation else len(self.forecasts),forecast_as_of=self.probe_learning.get("frozen_at") if self.probe_validation else self.forecast_at,observation_count=self.db.execute("select count(*) from cost_observations").fetchone()[0])
-        report=dict(probe_learning=dict(self.probe_learning,enabled=self.probe_validation,observations=self.db.execute("select count(*) from probe_learning_samples").fetchone()[0]),opportunity_audit=self.cluster_report,cost_gate=cost_report,mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
+        structural_report=dict(enabled=self.structural,new_hypotheses=len(STRUCTURAL_REGISTRY) if self.structural else 0,
+            funded_base_rules=len(BASE_REGISTRY)+(len(STRUCTURAL_REGISTRY) if self.structural else 0),
+            probe_evaluated_pairs=len({m for s,m in self.structural_activity}),
+            funded_new_forward_active=sum(a.entries>0 for a in working if ALL_BY_ID[a.family] in STRUCTURAL_REGISTRY) if self.structural and self.mode=="public_quote_forward_paper" else 0,
+            new_forward_active=sum(a.entries>0 for a in probes if ALL_BY_ID[a.family] in STRUCTURAL_REGISTRY) if self.structural and self.mode=="public_quote_forward_paper" else 0,
+            programs=[dict(id=a.family,market=a.market_symbol,evaluations=a.evaluated,entries=a.entries,closed=a.trades,realized=a.realized,fees=a.fees,open=bool(a.qty),last_action=a.last_action) for a in probes if ALL_BY_ID[a.family] in STRUCTURAL_REGISTRY],
+            passive=passive_summary(self.db) if self.structural else {})
+        report=dict(structural_research=structural_report,probe_learning=dict(self.probe_learning,enabled=self.probe_validation,observations=self.db.execute("select count(*) from probe_learning_samples").fetchone()[0]),opportunity_audit=self.cluster_report,cost_gate=cost_report,mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
             timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
-            implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=sum(a.last_evaluated_at>0 and t-a.last_evaluated_at<=MAX_AGE for a in working) if self.expanded else len(working),markets=sorted(set(MARKETS)|{x["symbol"] for x in wide_activity}),market_expansion=expanded_report,tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
+            implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY)+(len(STRUCTURAL_REGISTRY) if self.structural else 0),conditional_challengers=len(working)-len(BASE_REGISTRY)-(len(STRUCTURAL_REGISTRY) if self.structural else 0),reserved_agents=idle,evaluated_agents=sum(a.last_evaluated_at>0 and t-a.last_evaluated_at<=MAX_AGE for a in working) if self.expanded else len(working),markets=sorted(set(MARKETS)|{x["symbol"] for x in wide_activity}),market_expansion=expanded_report,tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
             forward_active_agents=sum(a.entries>0 for a in working) if self.mode=="public_quote_forward_paper" else 0,
             current_strategy_forward_active=sum(a.entries>a.generation_entries_start for a in working) if self.mode=="public_quote_forward_paper" else 0,
             closed_strategy_count=sum(a.trades>0 for a in working),
@@ -522,13 +553,13 @@ class Engine:
             recent_trades=recent,recent_trade_event_clusters=len(clusters),recent_trade_window_count=len(recent),
             invalidated_entries=sum(a.invalidated_entries for a in working),
             qualified_candidates=0,unqualified_research_only=True,
-            limitations=LIMITATIONS+(["Dev5 funded cold-start cost budget 1.2% break-even move; probes exempt. After 20 cluster observations spanning two hours, historical fee/cadence/parent mid-return heuristic must exceed current break-even plus 0.15 percentage points. Not a calibrated or validated forecast."] if self.cost_screen and not self.probe_validation else ["Dev6: funded entries require two sequential completed probe-only validation windows. No qualification at startup. Group-level evidence; probe fills remain simulated and biased by their own signals. No random/passive baseline yet."] if self.probe_validation else []))
+            limitations=LIMITATIONS+(["Dev5 funded cold-start cost budget 1.2% break-even move; probes exempt. After 20 cluster observations spanning two hours, historical fee/cadence/parent mid-return heuristic must exceed current break-even plus 0.15 percentage points. Not a calibrated or validated forecast."] if self.cost_screen and not self.probe_validation else ["Funded entries require two sequential completed probe-only validation windows. No qualification at startup. Group-level evidence; probes remain biased by their own signals. Dev7 adds same-entry passive comparisons for four new mechanisms; random-entry baseline pending."] if self.probe_validation else []))
         name="forward-report.json" if self.mode=="public_quote_forward_paper" else "synthetic-report.json"
         p=self.root/name;tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(p)
         return report
 
 def run(root):
-    engine=Engine(root,expanded=True,cost_screen=True,probe_validation=True);trade_feed=TradeFeed()
+    engine=Engine(root,expanded=True,cost_screen=True,probe_validation=True,structural=True);trade_feed=TradeFeed()
     print("SWARM",RELEASE,"registry",len(REGISTRY),"reserved",CAPACITY-len(REGISTRY),"epoch",engine.epoch,flush=True)
     while True:
         try:

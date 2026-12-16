@@ -45,6 +45,14 @@ def positive_size(x):
     except (TypeError,ValueError,IndexError,KeyError,OverflowError):return None
 
 
+def session_counter(tick,key,integer=False):
+    try:
+        value=float(tick[key][0])
+        if math.isfinite(value) and value>=0 and (not integer or value.is_integer()):
+            return int(value) if integer else value
+    except (TypeError,ValueError,IndexError,KeyError,OverflowError):pass
+    return None
+
 def build_report(catalog,tickers,now,previous=None,catalog_at=0,error=""):
     previous=previous or {}
     prev_time=previous.get("observed_at",0)
@@ -64,7 +72,7 @@ def build_report(catalog,tickers,now,previous=None,catalog_at=0,error=""):
                 tick=tickers[ident]
                 row.update(bid=bid,ask=ask,mid=mid,
                            bid_size=positive_size(tick["b"][2]) if len(tick["b"])>2 else None,
-                           ask_size=positive_size(tick["a"][2]) if len(tick["a"])>2 else None,spread_pct=spread,observed_at=now,scan_state="quote observed")
+                           ask_size=positive_size(tick["a"][2]) if len(tick["a"])>2 else None,spread_pct=spread,observed_at=now,scan_state="quote observed",session_trade_count=session_counter(tick,"t",True),session_volume=session_counter(tick,"v"))
                 prior=prev_rows.get(ident,{}).get("mid")
                 if prior and 0<now-prev_time<=MAX_CHANGE_GAP:
                     row["change_pct"]=100*(mid/prior-1)

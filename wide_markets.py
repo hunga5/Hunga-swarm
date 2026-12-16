@@ -6,11 +6,12 @@ per asset, with same-snapshot GBP conversion; no stablecoin peg assumption.
 """
 import math
 from collections import deque
-from strategies import Quote, BASE_REGISTRY, context_states
+from strategies import Quote, BASE_REGISTRY, context_states, STRUCTURAL_REGISTRY
 
 PORTABLE={"quote-drift","sell-exhaustion","range-break","failed-down-break",
           "queue-imbalance","ask-queue-depletion","spread-shock-recovery",
           "bid-led-reprice","bid-liquidity-refill"}
+PORTABLE.update(s.id for s in STRUCTURAL_REGISTRY)
 LOCAL={"trend","vol","spread","depth","skew"}
 FIAT={"GBP","USD","EUR","CAD","AUD","JPY","CHF","NZD","SEK","NOK","MXN","BRL","PLN","HKD","SGD"}
 MAX_AGE=75
@@ -74,39 +75,57 @@ def normalize(report,now,keep=()):
     out={}
     selected={"Kraken:"+r["id"]:(asset,r) for asset,(_,r) in preferred.items()}
     held={k:eligible[k] for k in keep if k in eligible and k not in selected}
+    alternate_bids={}
+    for key,(asset,r) in eligible.items():
+        _,cc=symbol(r)
+        alternate_bids.setdefault(asset,[]).append((key,r["bid"]*fx[cc][0]))
     for key,(asset,r) in {**selected,**held}.items():
         _,currency=symbol(r);b,a,bs,az,source=fx[currency]
         q=Quote(r["bid"]*b,r["ask"]*a,min(r["bid_size"],bs/r["bid"]),min(r["ask_size"],az/r["ask"]))
         out[key]={"quote":q,"symbol":r["symbol"],"exit_only":key in held,"asset":asset,"quote_currency":currency,
                   "observed_at":t,"fx_source":source,"fx_bid":b,"fx_ask":a,
                   "native_bid":r["bid"],"native_ask":r["ask"],
+                  "session_trade_count":r.get("session_trade_count"),"session_volume":r.get("session_volume"),
+                  "parity_gap":max((v/q.ask-1 for k,v in alternate_bids[asset] if k!=key),default=None),
                   "fee_rate":FEE*(1 if currency=="GBP" else 2),"slippage":SLIP*(1 if currency=="GBP" else 2)}
     return out,{"source_error":"","eligible_pairs":len(selected),"exclusions":excluded,"fx_currencies":sorted(fx),
                 "eligible_symbols":[v["symbol"] for v in out.values() if not v["exit_only"]]}
 
 class Router:
-    def __init__(self):
+    def __init__(self,structural=False):
         self.last=0;self.hist={};self.rows={};self.context={};self.stats={}
+        self.structural=structural;self.extras={}
     def ingest(self,report,now,keep=()):
         rows,stats=normalize(report or {},now,keep);t=(report or {}).get("observed_at",0)
         self.stats=stats
         if stats["source_error"]:
-            self.rows={};self.context={};self.hist={}
+            self.rows={};self.context={};self.hist={};self.extras={}
             return False
         if t<=self.last:return False
-        prior=self.last
+        prior=self.last;previous=self.rows
         for m in list(self.hist):
-            if m not in rows or t-prior>MAX_GAP:self.hist.pop(m)
+            if m not in rows or t-prior>MAX_GAP:self.hist.pop(m);self.extras.pop(m,None)
         self.rows=rows;self.context={}
+        btc=next((row["quote"].mid for row in rows.values() if row["asset"]=="BTC" and not row["exit_only"]),None)
         for m,row in rows.items():
             h=self.hist.setdefault(m,deque(maxlen=40));h.append(row["quote"])
             env={m:list(h)}
+            if self.structural:
+                ex=self.extras.setdefault(m,{k:deque(maxlen=40) for k in ("parity","beta_pairs","transaction_deltas","volume_deltas")})
+                ex["parity"].append(row["parity_gap"])
+                if btc and row["asset"]!="BTC":ex["beta_pairs"].append((row["quote"].mid,btc))
+                else:ex["beta_pairs"].clear()
+                p=previous.get(m,{})
+                for key,attr in (("transaction_deltas","session_trade_count"),("volume_deltas","session_volume")):
+                    curr,old=row.get(attr),p.get(attr)
+                    ex[key].append(curr-old if isinstance(curr,(int,float)) and isinstance(old,(int,float)) and curr>=old and 0<t-prior<=MAX_GAP and t//86400==prior//86400 else None)
+                env.update({k:list(v) for k,v in ex.items()})
             env["research_signals"]={s.id:bool(s.signal(env,m)) for s in BASE_REGISTRY if s.id in PORTABLE}
             env["research_context"]={m:context_states(env,m)}
             self.context[m]=env
         self.last=t
         return True
-    def market_for(self,s,agent,scope,claimed,cooldowns,eligible=None):
+    def market_for(self,s,agent,scope,claimed,cooldowns,eligible=None,priority=None):
         """Use the same observation set for every portable hypothesis; choose
         one compatible opportunity, otherwise evaluate a rotating market."""
         if agent.qty or agent.pending_at:
@@ -115,6 +134,7 @@ class Router:
         if not keys:return None
         offset=(abs(agent.id)+self.last//30)%len(keys)
         keys=keys[offset:]+keys[:offset]
+        if priority:keys.sort(key=priority)
         for m in keys:
             k=(scope,parent(s),self.rows[m]["asset"])
             if k not in claimed and self.last-cooldowns.get(k,-COOLDOWN)>=COOLDOWN and s.signal(self.context[m],m) and (eligible is None or eligible(self.rows[m])):
