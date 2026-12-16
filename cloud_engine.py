@@ -4,14 +4,15 @@ from pathlib import Path
 from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass, asdict
-from strategies import BTC, ETH, SOL, XRP, ADA, DOT, MARKETS, Quote, Trade, REGISTRY, BASE_REGISTRY, SHADOW_REGISTRY, BY_ID, prepare_research
+from strategies import BTC, ETH, SOL, XRP, ADA, DOT, MARKETS, Quote, Trade, REGISTRY, BASE_REGISTRY, SHADOW_REGISTRY, BY_ID, ALL_BY_ID, EVOLUTION_POOL, PROBE_ID, prepare_research
+from evolution import SCHEMA as EVOLUTION_SCHEMA, advance as evolution_advance
 
 FEE=.004
 SLIP=.0003
 START=500.
 CAPACITY=1000
 MAX_GAP=20
-RELEASE="competition-v3"
+RELEASE="evolution-v4"
 LIMITATIONS=[
     "Public Kraken REST quotes for six GBP spot assets and fresh BTC/USD execution flow. Quote timestamps are local receipt times.",
     "Spot long-only simulated next-quote entries and exits; no perpetual, leveraged or real orders.",
@@ -19,6 +20,7 @@ LIMITATIONS=[
     "Top-of-book displayed size is a cap, not a guarantee of fill. Agents do not compete for simulated liquidity.",
     "Free Render hosting can sleep; SQLite and reports are ephemeral and may reset on restart/redeploy.",
     "21 manually defined mechanisms and 979 distinct conditional challenger programs. Conditioned variants may overlap economically; structural uniqueness is not proof of independence or profitability.",
+    "256 separate probe accounts test a finite generated hypothesis search space. Promotion requires a frozen chronological 3-hour holdout, positive probe and negative incumbent net results in both windows, coverage and flat positions. No probe gains transfer to funded slots.",
     "Tournament scores use net realized returns shrunk toward zero. Minimum evidence gates and monthly chronological holdout are research heuristics, not proof of statistical significance. The main portfolio stays in cash until a separate allocation implementation.",
 ]
 
@@ -104,13 +106,17 @@ class Agent:
     signals:int=0
     rejected_entries:int=0
     spread_blocks:int=0
+    generation:int=0
+    generation_trades_start:int=0
+    generation_realized_start:float=0.
+    generation_entries_start:int=0
 
     def equity(self,q):
         # Conservative liquidation mark (estimated exit fee/slippage included).
         return self.cash+self.qty*q.bid*(1-SLIP)*(1-FEE)
 
     def step(self,t,h,q):
-        s=BY_ID[self.family]
+        s=ALL_BY_ID[self.family]
         fill=None
         self.evaluated+=1
         if self.qty:
@@ -163,6 +169,7 @@ class Engine:
         create table if not exists tournament(month text primary key,payload text not null);
         create table if not exists shadow_hypotheses(id text primary key,observations integer not null);
         create index if not exists fills_closed_agent on fills(closed,agent);""")
+        self.db.executescript(EVOLUTION_SCHEMA)
         with self.db:
             self.db.execute("insert or ignore into meta values ('epoch',?)",(uuid.uuid4().hex,))
         self.epoch=self.db.execute("select value from meta where key='epoch'").fetchone()[0]
@@ -170,10 +177,24 @@ class Engine:
         self.agents=[]
         for i,s in enumerate(REGISTRY):
             a=saved.get(i,Agent(i,s.id))
-            if a.family!=s.id: raise ValueError("Registry slot changed; use new cohort, not silent relabel")
+            if a.family!=s.id:
+                prior=self.db.execute("select new_strategy from evolution_promotions where slot=? order by at desc limit 1",(i,)).fetchone()
+                if not prior or prior[0]!=a.family or a.family not in ALL_BY_ID or s.kind!="conditional":
+                    raise ValueError("Unaudited registry change")
             a.pending_at=0 # don't execute stale signals after restart
             self.agents.append(a)
         if set(saved)-set(range(len(REGISTRY))): raise ValueError("Registry removed an existing slot")
+        self.probes=[]
+        with self.db:
+            if not self.db.execute("select count(*) from evolution_probes").fetchone()[0]:
+                self.db.executemany("insert into evolution_probes values (?,?,1)",
+                    [(s.id,json.dumps(asdict(self.make_probe(s)))) for s in SHADOW_REGISTRY])
+        for strategy,payload in self.db.execute("select strategy,payload from evolution_probes where active=1"):
+            a=Agent(**json.loads(payload));a.pending_at=0
+            if a.family!=strategy or PROBE_ID.get(strategy)!=a.id:raise ValueError("Invalid probe ledger identity")
+            self.probes.append(a)
+        if len(self.probes)!=len(SHADOW_REGISTRY) or len({a.family for a in self.agents+self.probes})!=len(self.agents)+len(self.probes):
+            raise ValueError("Duplicate or missing funded/probe program")
         self.last=self.db.execute("select coalesce(max(t),0) from history").fetchone()[0]
         self.events=self.db.execute("select count(*) from history").fetchone()[0]
         self.hist={m:deque(maxlen=120) for m in MARKETS}
@@ -181,10 +202,13 @@ class Engine:
         self.tournament_month=None;self.tournament={}
         self.shadow_counts=dict(self.db.execute("select id,observations from shadow_hypotheses"))
 
+    @staticmethod
+    def make_probe(s):return Agent(PROBE_ID[s.id],s.id)
+
     def reset_signals(self):
         for h in self.hist.values():h.clear()
         self.trade_history.clear()
-        for a in self.agents:a.pending_at=0
+        for a in self.agents+self.probes:a.pending_at=0
 
     def monthly_tournament(self,month):
         if self.tournament_month==month:return self.tournament
@@ -202,13 +226,16 @@ class Engine:
         # Require at least 20 observed UTC days (not uptime), 30 fills, and five
         # separate trading days. Never backfill selection after seeing holdout.
         coverage_ok=count_days>=20
-        stats=self.db.execute("select agent,count(*),sum(net),count(distinct date(closed,'unixepoch')) from fills where closed>=? and closed<? group by agent",(start,end)).fetchall()
-        selected=sorted(a for a,n,p,d in stats if coverage_ok and n>=30 and p>0 and d>=5)
+        stats=self.db.execute("select agent,strategy,count(*),sum(net),count(distinct date(closed,'unixepoch')) from fills where opened>=? and closed>=? and closed<? group by agent,strategy",(start,start,end)).fetchall()
+        current_families={a.id:a.family for a in self.agents}
+        selected_strategies={str(a):s for a,s,n,p,d in stats if coverage_ok and n>=30 and p>0 and d>=5 and current_families.get(a)==s}
+        selected=sorted(int(a) for a in selected_strategies)
         old=self.db.execute("select payload from tournament where month=?",(previous,)).fetchone()
-        old_selected=set(json.loads(old[0]).get("selected",[])) if old else set()
-        passed=sorted(a for a,n,p,d in stats if coverage_ok and a in old_selected and n>=30 and p>0 and d>=5)
+        old_selected=json.loads(old[0]).get("selected_strategies",{}) if old else {}
+        passed_strategies={str(a):s for a,s,n,p,d in stats if coverage_ok and old_selected.get(str(a))==s and current_families.get(a)==s and n>=30 and p>0 and d>=5}
+        passed=sorted(int(a) for a in passed_strategies)
         result={"month":month,"training_month":previous,"training_observed_days":count_days,"coverage_ok":coverage_ok,
-                "selected":selected,"passed_previous_holdout":passed,
+                "selected":selected,"selected_strategies":selected_strategies,"passed_previous_holdout":passed,"passed_strategies":passed_strategies,
                 "minimum_closed_trades":30,"minimum_trading_days":5,"minimum_observed_days":20,
                 "status":"frozen candidate cohort" if selected else "insufficient prior evidence","main_allocation":"not implemented; cash only"}
         with self.db:self.db.execute("insert into tournament values (?,?)",(month,json.dumps(result)))
@@ -226,25 +253,33 @@ class Engine:
         h["trade_previous"]=[x for x in self.trade_history if t-x.timestamp<=60]
         h["trade_new"]=fresh
         prepare_research(h)
-        shadow_hits=[s.id for s in SHADOW_REGISTRY if s.signal(h,s.market)]
+        shadow_hits=[a.family for a in self.probes if ALL_BY_ID[a.family].signal(h,ALL_BY_ID[a.family].market)]
         fills=[]
         # Stage state separately: transaction failure cannot advance memory/accounting.
         working=[Agent(**asdict(a)) for a in self.agents]
         for a in working:
-            f=a.step(t,h,quotes[BY_ID[a.family].market])
+            f=a.step(t,h,quotes[ALL_BY_ID[a.family].market])
             if f:fills.append(f)
+        probes=[Agent(**asdict(a)) for a in self.probes]
+        probe_fills=[]
+        for a in probes:
+            f=a.step(t,h,quotes[ALL_BY_ID[a.family].market])
+            if f:probe_fills.append(f)
         idle=CAPACITY-len(working)
-        equity=sum(a.equity(quotes[BY_ID[a.family].market]) for a in working)+idle*START
+        equity=sum(a.equity(quotes[ALL_BY_ID[a.family].market]) for a in working)+idle*START
         try:
             with self.db:
                 self.db.executemany("insert into fills values (?,?,?,?,?,?,?,?,?,?,?,?)",fills)
-                self.db.executemany("insert or replace into agents values (?,?)",[(a.id,json.dumps(asdict(a),allow_nan=False)) for a in working])
                 self.db.execute("insert into history values (?,?)",(t,equity))
+                self.db.executemany("insert into probe_fills values (?,?,?,?,?,?,?,?,?,?,?,?)",probe_fills)
+                evolution,probes=evolution_advance(self.db,t,working,probes,EVOLUTION_POOL,ALL_BY_ID,self.make_probe)
+                self.db.executemany("insert or replace into evolution_probes values (?,?,1)",[(a.family,json.dumps(asdict(a),allow_nan=False)) for a in probes])
+                self.db.executemany("insert or replace into agents values (?,?)",[(a.id,json.dumps(asdict(a),allow_nan=False)) for a in working])
                 self.db.executemany("insert into shadow_hypotheses values (?,1) on conflict(id) do update set observations=observations+1",[(x,) for x in shadow_hits])
         except Exception:
             self.reset_signals()
             raise
-        self.agents=working;self.last=t;self.events+=1
+        self.agents=working;self.probes=probes;self.last=t;self.events+=1
         for x in shadow_hits:self.shadow_counts[x]=self.shadow_counts.get(x,0)+1
         if fresh:
             self.last_trade_id=fresh[-1].id;self.forward_prints+=len(fresh);self.trade_history.extend(fresh)
@@ -254,26 +289,40 @@ class Engine:
         monthly=dict(self.db.execute("select agent,sum(net) from fills where closed>=? group by agent",(begin,)))
         rows=[]
         for a in working:
-            s=BY_ID[a.family]
+            s=ALL_BY_ID[a.family]
+            current_trades=a.trades-a.generation_trades_start
+            current_net=a.realized-a.generation_realized_start
             rows.append(dict(asdict(a),market=s.market,hypothesis=s.hypothesis,data_requirements=s.data,
                              entry_rule=s.entry,exit_rule=s.exit,hold=s.hold_seconds,stop=s.stop,target=s.target,stop_basis="midquote adverse move",target_basis="estimated net return",
                              status="implemented",strategy_kind=s.kind,base_id=s.base_id or s.id,conditions=list(s.conditions),
-                             competition_score=a.realized/(a.trades+20),evidence_status="sample ready" if a.trades>=20 else "collecting evidence",
-                             holdout_status="holdout passed" if a.id in tournament["passed_previous_holdout"] else "frozen holdout" if a.id in tournament["selected"] else "research",
+                             current_trades=current_trades,current_realized=current_net,current_entries=a.entries-a.generation_entries_start,
+                             competition_score=current_net/(current_trades+20),evidence_status="sample ready" if current_trades>=20 else "collecting evidence",
+                             holdout_status="holdout passed" if tournament.get("passed_strategies",{}).get(str(a.id))==a.family else "frozen holdout" if tournament.get("selected_strategies",{}).get(str(a.id))==a.family else "research",
                              equity=a.equity(quotes[s.market]),monthly_realized=monthly.get(a.id,0.)))
         # Rank by closed, fee-adjusted P&L per trade with shrinkage toward zero.
         # A score improves only through actual results; sparse / untested agents
         # are separated from the evidence-qualified leaderboard.
-        ordered=sorted(rows,key=lambda x:(x["trades"]>=20,x["competition_score"],x["realized"],-x["id"]),reverse=True)
+        ordered=sorted(rows,key=lambda x:(x["current_trades"]>=20,x["competition_score"],x["current_realized"],-x["id"]),reverse=True)
         for rank,row in enumerate(ordered,1):row["competition_rank"]=rank
         # Explicit dormant slots if registry size ever falls below CAPACITY.
         rows.extend(dict(id=i,family="unimplemented",status="reserved",market="-",cash=START,equity=START,qty=0.,trades=0,fees=0.,drawdown=0.,monthly_realized=0.) for i in range(len(rows),CAPACITY))
+        promotion_count=self.db.execute("select count(*) from evolution_promotions").fetchone()[0]
+        recent_promotions=[dict(slot=row[0],at=row[1],old=row[2],new=row[3]) for row in self.db.execute("select slot,at,old_strategy,new_strategy from evolution_promotions order by at desc limit 20")]
+        probe_leaders=sorted(probes,key=lambda a:(a.trades>=20,a.realized/(a.trades+20),a.realized),reverse=True)
+        evolution_report=dict(evolution,total_promotions=promotion_count,recent_promotions=recent_promotions,
+              active_probes=len(probes),pool_size=len(EVOLUTION_POOL),tested_probe_programs=self.db.execute("select count(*) from evolution_probes").fetchone()[0],
+              probe_forward_active=sum(a.entries>0 for a in probes) if self.mode=="public_quote_forward_paper" else 0,
+              probe_open_positions=sum(bool(a.qty) for a in probes),
+              probe_closed_trades=self.db.execute("select count(*) from probe_fills").fetchone()[0],
+              probe_realized=self.db.execute("select coalesce(sum(net),0) from probe_fills").fetchone()[0],
+              probe_leaders=[dict(strategy=a.family,net=a.realized,trades=a.trades,equity=a.equity(quotes[ALL_BY_ID[a.family].market])) for a in probe_leaders[:10]])
         report=dict(mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
             timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
-            implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=len(working),markets=list(MARKETS),tournament=tournament,competition_evidence_ready=sum(a.trades>=20 for a in working),shadow_candidates=len(SHADOW_REGISTRY),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted(SHADOW_REGISTRY,key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["realized"],trades=x["trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
+            implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=len(working),markets=list(MARKETS),tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
             forward_active_agents=sum(a.entries>0 for a in working) if self.mode=="public_quote_forward_paper" else 0,
+            current_strategy_forward_active=sum(a.entries>a.generation_entries_start for a in working) if self.mode=="public_quote_forward_paper" else 0,
             closed_strategy_count=sum(a.trades>0 for a in working),
-            strategy_count_target=CAPACITY,research_equity=equity,main_equity=START,validated_agents=len(tournament["passed_previous_holdout"]),
+            strategy_count_target=CAPACITY,research_equity=equity,main_equity=START,validated_agents=sum(x.get("holdout_status")=="holdout passed" for x in rows),
             main_status="cash only — allocation not implemented",events=self.events,
             closed_trades=sum(a.trades for a in working),open_positions=sum(bool(a.qty) for a in working),
             total_fees=sum(a.fees for a in working),signals=sum(a.signals for a in working),rejected_entries=sum(a.rejected_entries for a in working),spread_blocks=sum(a.spread_blocks for a in working),forward_trade_prints=self.forward_prints,trade_feed_error=feed_error,leaderboard=rows,
@@ -294,7 +343,7 @@ def run(root):
             quotes=public_quotes()
             report=engine.process(int(time.time()),quotes,trades,trade_feed.error)
             if report and (report["events"]%15==1 or report["closed_trades"] and report["recent_trades"][0]["closed"]==report["market_timestamp"]):
-                print("Paper quote cycles",report["events"],"closed",report["closed_trades"],"strategies",report["implemented_strategies"],"forward_active",report["forward_active_agents"],"signals",report["signals"],"rejected",report["rejected_entries"],"prints",report["forward_trade_prints"],"feed_error",report["trade_feed_error"] or "none",flush=True)
+                print("Paper quote cycles",report["events"],"closed",report["closed_trades"],"strategies",report["implemented_strategies"],"forward_active",report["forward_active_agents"],"signals",report["signals"],"rejected",report["rejected_entries"],"prints",report["forward_trade_prints"],"probe_closed",report["evolution"]["probe_closed_trades"],"promotions",report["evolution"]["total_promotions"],"equity",round(report["research_equity"],4),"net_pnl",round(report["research_equity"]-CAPACITY*START,4),"fees",round(report["total_fees"],4),"epoch",report["epoch"],"feed_error",report["trade_feed_error"] or "none",flush=True)
         except Exception as exc:
             print("Paper feed/engine error",type(exc).__name__,flush=True)
             engine.reset_signals()

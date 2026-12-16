@@ -26,5 +26,6 @@ if __name__=='__main__':
     from threading import Thread
     from cloud_engine import run
     Thread(target=run,args=(ROOT,),daemon=True).start()
-    ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler).serve_forever()
+    host='0.0.0.0' if os.environ.get('RENDER') or os.environ.get('PORT') else '127.0.0.1'
+    ThreadingHTTPServer((host,int(os.environ.get('PORT','8765'))),Handler).serve_forever()
 

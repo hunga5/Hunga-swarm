@@ -404,3 +404,11 @@ BY_ID={s.id:s for s in REGISTRY}
 assert len(REGISTRY)==len(BY_ID)==1000
 assert len({(s.base_id or s.id,s.conditions) for s in REGISTRY})==1000
 
+
+# Finite, predeclared context hypothesis search space. Newly promoted probes
+# are replenished without reusing a previously tested probe.
+EVOLUTION_POOL=generate_challengers(1000-len(BASE_REGISTRY)+1536)[1000-len(BASE_REGISTRY):]
+assert len(EVOLUTION_POOL)>=len(SHADOW_REGISTRY)
+assert [x.id for x in EVOLUTION_POOL[:len(SHADOW_REGISTRY)]]==[x.id for x in SHADOW_REGISTRY]
+ALL_BY_ID={**BY_ID,**{s.id:s for s in EVOLUTION_POOL}}
+PROBE_ID={s.id:-i-1 for i,s in enumerate(EVOLUTION_POOL)}

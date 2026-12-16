@@ -214,7 +214,7 @@ class CompetitionTests(unittest.TestCase):
                 with e.db:
                     e.db.executemany("insert into history values (?,500000)",[(month_ts(month,day),) for day in range(1,21)])
                     for i in range(30):
-                        t=month_ts(month,1+i//2)+i
+                        t=month_ts(month,1+i//2)+10+i
                         e.db.execute("insert into fills values (?,?,?,?,?,?,?,?,?,?,?,?)",(0,"quote-drift",BTC,t-2,t-1,t,100,101,.1,.07,.03,"fixture"))
                 if month=="2026-10":
                     first=e.monthly_tournament("2026-11")
@@ -223,6 +223,95 @@ class CompetitionTests(unittest.TestCase):
             second=e.monthly_tournament("2026-12")
             self.assertEqual(second["passed_previous_holdout"],[0])
             e.db.close()
+
+class EvolutionTests(unittest.TestCase):
+    def seed_window(self,e,start,a,p,positive=True):
+        # Explicit synthetic database fixtures, not claimed forward fills.
+        with e.db:
+            for hour in range(2):
+                e.db.executemany("insert or ignore into history values (?,500000)",[(start+hour*3600+30+j*3,) for j in range(60)])
+                for j in range(10):
+                    t=start+hour*3600+300+j*5
+                    for table,x,net in (("fills",a,-.2),("probe_fills",p,.2 if positive else -.2)):
+                        e.db.execute(f"insert into {table} values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (x.id,x.family,ALL_BY_ID[x.family].market,t-2,t-1,t,100,100+net+.05,1,net,.05,"synthetic fixture"))
+                        x.cash+=net;x.realized+=net;x.trades+=1;x.entries+=1;x.fees+=.05
+
+    def test_two_window_promotion_conserves_slot_and_restarts(self):
+        from evolution import WINDOW
+        with tempfile.TemporaryDirectory() as root:
+            e=Engine(root,"synthetic_test")
+            p=e.probes[0]
+            a=next(x for x in e.agents if ALL_BY_ID[x.family].kind=="conditional" and ALL_BY_ID[x.family].base_id==ALL_BY_ID[p.family].base_id)
+            slot=a.id;old=a.family;challenger=p.family;start=WINDOW*500
+            self.seed_window(e,start,a,p)
+            r=e.process(start+WINDOW,snapshot())
+            self.assertEqual(r["evolution"]["total_promotions"],0)
+            self.assertEqual(r["evolution"]["nominations"][0]["candidate"],challenger)
+            self.assertEqual(r["evolution"]["nominations"][0]["slot"],slot)
+            self.assertEqual(r["evolution"]["nominations"][0]["incumbent"],old)
+            a=e.agents[slot];p=next(x for x in e.probes if x.family==challenger)
+            self.seed_window(e,start+WINDOW,a,p)
+            old_cash=a.cash;old_realized=a.realized;old_trades=a.trades
+            # Roll back the whole transaction, including a proposed promotion.
+            e.db.execute("create trigger fail_promotion before insert on agents begin select raise(abort,'fixture');end;")
+            with self.assertRaises(Exception):e.process(start+2*WINDOW,snapshot())
+            self.assertEqual(e.agents[slot].family,old)
+            self.assertEqual(e.db.execute("select count(*) from evolution_promotions").fetchone()[0],0)
+            e.db.execute("drop trigger fail_promotion")
+            r=e.process(start+2*WINDOW,snapshot())
+            a=e.agents[slot]
+            self.assertEqual(r["evolution"]["total_promotions"],1)
+            self.assertEqual(a.family,challenger);self.assertEqual(a.generation,1)
+            self.assertAlmostEqual(a.cash,old_cash);self.assertAlmostEqual(a.realized,old_realized)
+            self.assertEqual(a.trades,old_trades)
+            row=r["leaderboard"][slot]
+            self.assertEqual(row["current_trades"],0);self.assertEqual(row["current_realized"],0)
+            self.assertEqual(row["holdout_status"],"research")
+            self.assertEqual(len(e.probes),256);self.assertNotIn(challenger,{x.family for x in e.probes})
+            self.assertEqual(len({x.family for x in e.agents+e.probes}),1256)
+            self.assertEqual(e.db.execute("select count(*) from fills where agent=? and strategy=?",(slot,old)).fetchone()[0],40)
+            self.assertEqual(e.db.execute("select count(*) from probe_fills where strategy=?",(challenger,)).fetchone()[0],40)
+            epoch=e.epoch;e.db.close()
+            e=Engine(root,"synthetic_test")
+            self.assertEqual(e.epoch,epoch);self.assertEqual(e.agents[slot].family,challenger)
+            self.assertEqual(e.agents[slot].generation,1);self.assertEqual(len(e.probes),256)
+            self.assertEqual(e.process(start+2*WINDOW+1,snapshot())["evolution"]["total_promotions"],1)
+            e.db.close()
+
+    def test_reject_loss_open_position_or_missing_holdout_coverage(self):
+        from evolution import WINDOW
+        for failure in ("loss","open","coverage"):
+            with self.subTest(failure=failure),tempfile.TemporaryDirectory() as root:
+                e=Engine(root,"synthetic_test")
+                p=e.probes[0];a=next(x for x in e.agents if ALL_BY_ID[x.family].kind=="conditional" and ALL_BY_ID[x.family].base_id==ALL_BY_ID[p.family].base_id)
+                slot=a.id;old=a.family;challenger=p.family;start=WINDOW*500
+                self.seed_window(e,start,a,p)
+                self.assertTrue(e.process(start+WINDOW,snapshot())["evolution"]["nominations"])
+                a=e.agents[slot];p=next(x for x in e.probes if x.family==challenger)
+                if failure!="coverage":self.seed_window(e,start+WINDOW,a,p,positive=failure!="loss")
+                if failure=="open":
+                    a.qty=.1;a.entry=100.;a.entry_mid=100.;a.opened=start+2*WINDOW-1;a.cash-=10
+                r=e.process(start+2*WINDOW,snapshot())
+                self.assertEqual(r["evolution"]["total_promotions"],0)
+                self.assertEqual(e.agents[slot].family,old)
+                self.assertTrue(r["evolution"]["dismissed"])
+                e.db.close()
+
+    def test_late_nomination_cannot_use_earlier_holdout_trades(self):
+        from evolution import WINDOW
+        with tempfile.TemporaryDirectory() as root:
+            e=Engine(root,"synthetic_test")
+            p=e.probes[0];a=next(x for x in e.agents if ALL_BY_ID[x.family].kind=="conditional" and ALL_BY_ID[x.family].base_id==ALL_BY_ID[p.family].base_id)
+            slot=a.id;old=a.family;candidate=p.family;start=WINDOW*500
+            self.seed_window(e,start,a,p)
+            # First review is late in the confirmation window.
+            self.assertTrue(e.process(start+WINDOW+7200,snapshot())["evolution"]["nominations"])
+            a=e.agents[slot];p=next(x for x in e.probes if x.family==candidate)
+            self.seed_window(e,start+WINDOW,a,p)
+            r=e.process(start+2*WINDOW,snapshot())
+            self.assertEqual(r["evolution"]["total_promotions"],0)
+            self.assertEqual(e.agents[slot].family,old);e.db.close()
 
 class HttpTests(unittest.TestCase):
     def test_routes(self):
