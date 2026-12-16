@@ -73,7 +73,8 @@ def advance(db,t,agents,probes,pool,registry,agent_factory):
                  "holdout_start":holdout_start,"holdout_end":window,"coverage_hours":holdout_coverage,
                  "old_account":asdict(a),"probe_account":asdict(p)}
         old=a.family
-        a.family=p.family;a.pending_at=0;a.signal_at=0
+        a.family=p.family;a.pending_at=0;a.pending_mid=0.;a.signal_at=0
+        a.last_action="new generation awaiting evaluation";a.last_evaluated_at=0;a.last_rejection=""
         a.generation+=1;a.generation_trades_start=a.trades;a.generation_realized_start=a.realized
         a.generation_entries_start=a.entries
         a.entry=0.;a.entry_mid=0.;a.entry_fee=0.;a.opened=0

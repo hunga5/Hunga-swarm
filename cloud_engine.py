@@ -12,8 +12,9 @@ SLIP=.0003
 START=500.
 CAPACITY=1000
 MAX_GAP=20
-RELEASE="evolution-v4"
+RELEASE="evolution-v5-dev1"
 LIMITATIONS=[
+    "V5 development build: pre-fill revalidation and telemetry only; no proven positive expectancy, no full-market strategy execution, and no cost-qualified candidates yet.",
     "Public Kraken REST quotes for six GBP spot assets and fresh BTC/USD execution flow. Quote timestamps are local receipt times.",
     "Spot long-only simulated next-quote entries and exits; no perpetual, leveraged or real orders.",
     "Assumed 0.4% taker fee and 0.03% additional slippage per side, plus quoted spread; not guaranteed live costs.",
@@ -92,6 +93,12 @@ class Agent:
     opened:int=0
     signal_at:int=0
     pending_at:int=0
+    pending_mid:float=0.
+    last_evaluated_at:int=0
+    last_action:str="not evaluated"
+    last_rejection:str=""
+    invalidated_entries:int=0
+    estimated_roundtrip_cost_pct:float=0.
     exit_pending_at:int=0
     exit_pending_reason:str=""
     trades:int=0
@@ -119,6 +126,9 @@ class Agent:
         s=ALL_BY_ID[self.family]
         fill=None
         self.evaluated+=1
+        self.last_evaluated_at=t
+        self.last_action="monitoring position" if self.qty else "evaluating"
+        self.estimated_roundtrip_cost_pct=100*(1-q.bid*(1-SLIP)*(1-FEE)/(q.ask*(1+SLIP)*(1+FEE)))
         if self.qty:
             if self.exit_pending_at and t>self.exit_pending_at and q.bid_size>=self.qty:
                 p=q.bid*(1-SLIP);fee=self.qty*p*FEE
@@ -126,7 +136,8 @@ class Agent:
                 self.cash+=self.qty*p-fee;self.fees+=fee;self.trades+=1;self.realized+=net
                 self.wins+=int(net>0);self.losses+=int(net<0)
                 fill=(self.id,self.family,s.market,self.signal_at,self.opened,t,self.entry,p,self.qty,net,self.entry_fee+fee,self.exit_pending_reason)
-                self.qty=0.;self.pending_at=0;self.exit_pending_at=0;self.exit_pending_reason=""
+                self.qty=0.;self.pending_at=0;self.pending_mid=0.;self.exit_pending_at=0;self.exit_pending_reason=""
+                self.last_action="closed position"
             elif not self.exit_pending_at:
                 estimated=q.bid*(1-SLIP)*(1-FEE)/(self.entry*(1+FEE))-1
                 adverse=q.mid/self.entry_mid-1
@@ -134,6 +145,7 @@ class Agent:
                         "time" if t-self.opened>=s.hold_seconds else "thesis invalidated" if s.invalidated(h,s.market,self.entry_mid) else "")
                 if reason:
                     self.exit_pending_at=t;self.exit_pending_reason=reason
+                    self.last_action="exit queued"
         elif self.pending_at:
             # Signal was generated at a strictly earlier quote. Cancel on stale
             # signal, abnormally wide spread or insufficient displayed size.
@@ -141,17 +153,45 @@ class Agent:
                 p=q.ask*(1+SLIP)
                 notional=min(50.,self.cash*s.max_fraction)/(1+FEE)
                 qty=notional/p
-                if t-self.pending_at<=MAX_GAP and q.spread<.003 and notional>=5 and qty<=q.ask_size:
+                # Reject a thesis which already failed before entering. Do not
+                # require an impulse signal to repeat; it is an event, not a state.
+                if t-self.pending_at>MAX_GAP:
+                    rejection="stale signal"
+                elif self.pending_mid<=0:
+                    rejection="missing signal reference"
+                elif q.mid/self.pending_mid-1<=-s.stop or s.invalidated(h,s.market,self.pending_mid):
+                    rejection="thesis invalidated before entry"
+                    self.invalidated_entries+=1
+                elif q.spread>=.003:
+                    rejection="spread too wide"
+                elif notional<5:
+                    rejection="insufficient cash"
+                elif qty>q.ask_size:
+                    rejection="insufficient displayed ask depth"
+                else:
+                    rejection=""
+                if not rejection:
                     fee=notional*FEE
                     self.qty=qty;self.cash-=notional+fee;self.entry=p;self.entry_fee=fee
                     self.entry_mid=q.mid;self.opened=t;self.signal_at=self.pending_at
                     self.entries+=1;self.fees+=fee
-                else:self.rejected_entries+=1
-                self.pending_at=0
+                    self.last_action="opened unqualified paper experiment"
+                    self.last_rejection=""
+                else:
+                    self.rejected_entries+=1
+                    self.last_action="entry rejected"
+                    self.last_rejection=rejection
+                self.pending_at=0;self.pending_mid=0.
         elif s.signal(h,s.market):
             self.signals+=1
-            if q.spread<.003:self.pending_at=t
-            else:self.spread_blocks+=1
+            if q.spread<.003:
+                self.pending_at=t;self.pending_mid=q.mid
+                self.last_action="signal queued"
+            else:
+                self.spread_blocks+=1
+                self.last_action="signal blocked";self.last_rejection="spread too wide"
+        else:
+            self.last_action="no matching entry signal"
         eq=self.equity(q);self.peak=max(self.peak,eq);self.drawdown=max(self.drawdown,1-eq/self.peak)
         return fill
 
@@ -161,7 +201,7 @@ class Engine:
         self.root=Path(root);self.mode=mode
         # Separate DB to avoid mixing legacy four-family experiments with new cohort.
         # Preserve existing cloud.sqlite if it survives the deploy.
-        self.db=sqlite3.connect(self.root/("hypotheses.sqlite" if mode=="public_quote_forward_paper" else "synthetic.sqlite"))
+        self.db=sqlite3.connect(self.root/("hypotheses-v5.sqlite" if mode=="public_quote_forward_paper" else "synthetic.sqlite"))
         self.db.executescript("""create table if not exists meta(key text primary key,value text);
         create table if not exists agents(id integer primary key,payload text not null);
         create table if not exists fills(agent integer,strategy text,market text,signal_at integer,opened integer,closed integer,entry real,exit real,quantity real,net real,fees real,reason text,primary key(agent,opened));
@@ -181,7 +221,7 @@ class Engine:
                 prior=self.db.execute("select new_strategy from evolution_promotions where slot=? order by at desc limit 1",(i,)).fetchone()
                 if not prior or prior[0]!=a.family or a.family not in ALL_BY_ID or s.kind!="conditional":
                     raise ValueError("Unaudited registry change")
-            a.pending_at=0 # don't execute stale signals after restart
+            a.pending_at=0;a.pending_mid=0. # don't execute stale signals after restart
             self.agents.append(a)
         if set(saved)-set(range(len(REGISTRY))): raise ValueError("Registry removed an existing slot")
         self.probes=[]
@@ -190,7 +230,7 @@ class Engine:
                 self.db.executemany("insert into evolution_probes values (?,?,1)",
                     [(s.id,json.dumps(asdict(self.make_probe(s)))) for s in SHADOW_REGISTRY])
         for strategy,payload in self.db.execute("select strategy,payload from evolution_probes where active=1"):
-            a=Agent(**json.loads(payload));a.pending_at=0
+            a=Agent(**json.loads(payload));a.pending_at=0;a.pending_mid=0.
             if a.family!=strategy or PROBE_ID.get(strategy)!=a.id:raise ValueError("Invalid probe ledger identity")
             self.probes.append(a)
         if len(self.probes)!=len(SHADOW_REGISTRY) or len({a.family for a in self.agents+self.probes})!=len(self.agents)+len(self.probes):
@@ -208,7 +248,7 @@ class Engine:
     def reset_signals(self):
         for h in self.hist.values():h.clear()
         self.trade_history.clear()
-        for a in self.agents+self.probes:a.pending_at=0
+        for a in self.agents+self.probes:a.pending_at=0;a.pending_mid=0.
 
     def monthly_tournament(self,month):
         if self.tournament_month==month:return self.tournament
@@ -294,7 +334,7 @@ class Engine:
             current_net=a.realized-a.generation_realized_start
             rows.append(dict(asdict(a),market=s.market,hypothesis=s.hypothesis,data_requirements=s.data,
                              entry_rule=s.entry,exit_rule=s.exit,hold=s.hold_seconds,stop=s.stop,target=s.target,stop_basis="midquote adverse move",target_basis="estimated net return",
-                             status="implemented",strategy_kind=s.kind,base_id=s.base_id or s.id,conditions=list(s.conditions),
+                             status="implemented",cost_qualification="unqualified research; no forecast validated",strategy_kind=s.kind,base_id=s.base_id or s.id,conditions=list(s.conditions),
                              current_trades=current_trades,current_realized=current_net,current_entries=a.entries-a.generation_entries_start,
                              competition_score=current_net/(current_trades+20),evidence_status="sample ready" if current_trades>=20 else "collecting evidence",
                              holdout_status="holdout passed" if tournament.get("passed_strategies",{}).get(str(a.id))==a.family else "frozen holdout" if tournament.get("selected_strategies",{}).get(str(a.id))==a.family else "research",
@@ -316,6 +356,16 @@ class Engine:
               probe_closed_trades=self.db.execute("select count(*) from probe_fills").fetchone()[0],
               probe_realized=self.db.execute("select coalesce(sum(net),0) from probe_fills").fetchone()[0],
               probe_leaders=[dict(strategy=a.family,net=a.realized,trades=a.trades,equity=a.equity(quotes[ALL_BY_ID[a.family].market])) for a in probe_leaders[:10]])
+        # Preserve per-account fills; count correlated events separately in the report window.
+        recent=[]
+        clusters=set()
+        for raw in self.db.execute("select * from fills order by closed desc,agent limit 200"):
+            f=dict(zip(("agent","strategy","market","signal_at","opened","closed","entry","exit","quantity","net","fees","reason"),raw),side=1)
+            identity=ALL_BY_ID[f["strategy"]]
+            f.update(gross_execution_pnl=f["net"]+f["fees"],hold_seconds=f["closed"]-f["opened"],base_id=identity.base_id or identity.id,
+                     thesis=identity.hypothesis,entry_rule=identity.entry,exit_rule=identity.exit)
+            clusters.add((f["base_id"],f["market"],f["signal_at"]))
+            recent.append(f)
         report=dict(mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
             timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
             implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=len(working),markets=list(MARKETS),tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
@@ -327,8 +377,9 @@ class Engine:
             closed_trades=sum(a.trades for a in working),open_positions=sum(bool(a.qty) for a in working),
             total_fees=sum(a.fees for a in working),signals=sum(a.signals for a in working),rejected_entries=sum(a.rejected_entries for a in working),spread_blocks=sum(a.spread_blocks for a in working),forward_trade_prints=self.forward_prints,trade_feed_error=feed_error,leaderboard=rows,
             equity_history=[dict(t=s,equity=e) for s,e in self.db.execute("select * from history order by t desc limit 500").fetchall()[::-1]],
-            recent_trades=[dict(zip(("agent","strategy","market","signal_at","opened","closed","entry","exit","quantity","net","fees","reason"),r),side=1)
-                          for r in self.db.execute("select * from fills order by closed desc,agent limit 200")],
+            recent_trades=recent,recent_trade_event_clusters=len(clusters),recent_trade_window_count=len(recent),
+            invalidated_entries=sum(a.invalidated_entries for a in working),
+            qualified_candidates=0,unqualified_research_only=True,
             limitations=LIMITATIONS)
         name="forward-report.json" if self.mode=="public_quote_forward_paper" else "synthetic-report.json"
         p=self.root/name;tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(p)

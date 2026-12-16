@@ -1,10 +1,20 @@
+# SWARM Evolution V5 development build
+
+**Not a release candidate. No evidence of profitability. Six-market paper strategies remain the baseline; broad market surveillance is now a separate feed.** Keep this branch in its own extracted folder. V5 creates a new `hypotheses-v5.sqlite` and does not migrate or alter V4's `hypotheses.sqlite`. Do not copy V4 data into the V5 ledger. The V5 local dashboard defaults to http://localhost:8766 (V4 uses 8765) and binds only to 127.0.0.1.
+
+New dev1 changes: pre-fill thesis revalidation, per-agent evaluation/activity/rejection telemetry, full-precision execution prices, separate paper P&L view, fee and pre-fee execution P&L diagnostics, related-event cluster counts and a public Kraken market survey (all catalog pairs and available tickers, 30-second batch observations). Survey coverage is not full-market strategy execution, and these research trades are not cost-qualified. Full strategy expansion, independent experimental learning, calibrated return forecasts and Windows live verification remain release blockers.
+
+Tests: `py -3 -m unittest -q test_swarm test_v5_guard test_market_survey`. All trades are paper-only. For dev testing use the usual dashboard.py in this branch's separate folder, never concurrently against the same ledger. See V5-ACCEPTANCE.md and V4-CHURN-AUDIT.md.
+
+---
+
 # HUNGA SWARM — paper-only research
 
 Run with Python 3.10+ using the standard library. No private exchange credentials or real orders are used.
 
-Windows: extract this repository to a persistent folder, open Terminal there and run `py -3 dashboard.py`. Open http://localhost:8765. Keep the computer awake and the terminal open. On Linux/macOS use `python3 dashboard.py`.
+Windows: extract this repository to a persistent folder, open Terminal there and run `py -3 dashboard.py`. Open http://localhost:8766 for this development branch. Keep the computer awake and the terminal open. On Linux/macOS use `python3 dashboard.py`.
 
-**Keep your SQLite ledger**: `hypotheses.sqlite` stores forward account state, paper fills, evolution trials, archived incumbent generations and chronological reviews. Do not delete it or replace the folder when upgrading. Stop the process before copying the database or applying new source files. Do not upload your ledger to GitHub. Free Render local storage is ephemeral, and the service sleeps; logs include aggregate P&L snapshots but are not a durable full ledger.
+**Keep your SQLite ledger**: `hypotheses-v5.sqlite` stores this branch's forward account state, paper fills, evolution trials, archived incumbent generations and chronological reviews. Do not delete it or replace the folder when upgrading. Stop the process before copying the database or applying new source files. Do not upload your ledger to GitHub. Free Render local storage is ephemeral, and the service sleeps; logs include aggregate P&L snapshots but are not a durable full ledger.
 
 ## Autonomous research
 
