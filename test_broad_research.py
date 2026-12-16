@@ -56,6 +56,37 @@ class BroadTests(unittest.TestCase):
             self.assertIn("unmarked",e.states[("ANYUSD",NAMES[0])]["action"])
             e.db.close()
 
+    def test_liquidity_hypothesis_is_not_price_momentum_and_revalidates_depth(self):
+        q=[(99.99,100.01,10.,10.)]*3+[(99.8,100.2,10.,10.)]*2+[(99.99,100.01,20.,5.)]
+        self.assertIsNotNone(event(NAMES[2],[100.]*6,flat_cost(99.99,100.01),q))
+        self.assertTrue(all(event(n,[100.]*6,flat_cost(99.99,100.01),q) is None for n in NAMES[:2]))
+        with tempfile.TemporaryDirectory() as p:
+            e=BroadResearch(p)
+            for i,(bid,ask,bs,az) in enumerate(q+[(99.99,100.01,1.,20.)]):
+                r=report(100+30*i,{"A":100.})
+                r["pairs"][0].update(bid=bid,ask=ask,bid_size=bs,ask_size=az)
+                e.process(r)
+            s=e.states[("A",NAMES[2])]
+            self.assertEqual(s["signals"],1)
+            self.assertIsNone(s["position"])
+            self.assertEqual(s["rejection_reasons"],{"pending liquidity thesis invalidated":1})
+            e.db.close()
+
+    def test_preserve_legacy_outcomes_without_mixing_new_evidence(self):
+        import sqlite3
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as p:
+            path=Path(p)/"market-research-v5.sqlite"
+            with sqlite3.connect(path) as db:
+                db.execute("create table outcomes(market text,hypothesis text,signal_at integer,opened integer,closed integer,entry real,exit real,net_return real,fees_return real,reason text,primary key(market,hypothesis,opened))")
+                db.execute("insert into outcomes values (?,?,?,?,?,?,?,?,?,?)",("A",NAMES[0],1,2,3,100,101,.01,.008,"legacy"))
+            e=BroadResearch(p)
+            r=e.summary()
+            self.assertEqual(r["hypotheses"][0]["closed"],0)
+            self.assertEqual(r["hypotheses"][0]["legacy_closed"],1)
+            self.assertEqual(r["recent_outcomes"][0]["version"],"broad-v5-dev2")
+            e.db.close()
+
     def test_no_depth_no_experiment(self):
         with tempfile.TemporaryDirectory() as p:
             e=BroadResearch(p)

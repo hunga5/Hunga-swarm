@@ -12,7 +12,7 @@ SLIP=.0003
 START=500.
 CAPACITY=1000
 MAX_GAP=20
-RELEASE="evolution-v5-dev2"
+RELEASE="evolution-v5-dev3"
 LIMITATIONS=[
     "V5 development build: pre-fill revalidation, telemetry, broad quote survey and separate market-wide shadow experiments; no proven positive expectancy, no full-market funded strategy execution, and no cost-qualified candidates yet.",
     "Public Kraken REST quotes for six GBP spot assets and fresh BTC/USD execution flow. Quote timestamps are local receipt times.",
