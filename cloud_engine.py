@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass, asdict
 from strategies import BTC, ETH, SOL, XRP, ADA, DOT, MARKETS, Quote, Trade, REGISTRY, BASE_REGISTRY, SHADOW_REGISTRY, BY_ID, ALL_BY_ID, EVOLUTION_POOL, PROBE_ID, prepare_research
+from cost_gate import SCHEMA as COST_SCHEMA, estimates as cost_estimates, decide as cost_decide, COLD_COST_MAX, MARGIN
+from opportunity_clusters import group_fills, diversity_score, cluster_expectancy
 from evolution import SCHEMA as EVOLUTION_SCHEMA, advance as evolution_advance
 from wide_markets import Router, portable, parent, asset_for, COOLDOWN, MAX_AGE, MAX_GAP as WIDE_GAP
 
@@ -13,9 +15,9 @@ SLIP=.0003
 START=500.
 CAPACITY=1000
 MAX_GAP=20
-RELEASE="evolution-v5-dev4"
+RELEASE="evolution-v5-dev5"
 LIMITATIONS=[
-    "V5 dev4: compatible local-quote programs route over fresh online GBP/USD/EUR spot pairs; other programs retain their original market dependencies. No cost-qualified candidates or proven positive expectancy.",
+    "V5: compatible local-quote programs route over fresh online GBP/USD/EUR spot pairs; other programs retain their original market dependencies. No cost-qualified candidates or proven positive expectancy.",
     "Fast Kraken REST quotes for six GBP pairs plus 30-second wide survey snapshots; quote timestamps are local receipt. One preferred supported fiat pair per asset; same-snapshot FX only.",
     "Wide execution uses GBP-equivalent bid/ask with displayed FX depth and modeled extra fee/slippage per non-GBP leg. Converted signals include FX movement. Wide and fast cadence are not directly comparable.",
     "One queued entry per mechanism and market per 5-minute cooldown in each cohort; this reduces repeated events, not proof of statistical independence. Wide promotion disabled pending matched-market holdout.",
@@ -24,7 +26,7 @@ LIMITATIONS=[
     "Top-of-book displayed size is a cap, not a guarantee of fill. Agents do not compete for simulated liquidity.",
     "Free Render hosting can sleep; SQLite and reports are ephemeral and may reset on restart/redeploy.",
     "21 manually defined mechanisms and 979 distinct conditional challenger programs. Conditioned variants may overlap economically; structural uniqueness is not proof of independence or profitability.",
-    "256 separate probe accounts test a finite generated hypothesis search space. Promotion requires a frozen chronological 3-hour holdout, positive probe and negative incumbent net results in both windows, coverage and flat positions. No probe gains transfer to funded slots.",
+    "256 probes test a finite generated search space. Expanded promotions remain paused pending matched-market holdout; probe gains never transfer to funded slots.",
     "Tournament scores use net realized returns shrunk toward zero. Minimum evidence gates and monthly chronological holdout are research heuristics, not proof of statistical significance. The main portfolio stays in cash until a separate allocation implementation.",
 ]
 
@@ -61,20 +63,31 @@ class TradeFeed:
     def __init__(self):
         self.cursor=None;self.last_id=-1;self.last_poll=0
         self.start=time.time();self.error="";self.samples=0
+        self.telemetry=dict(polls=0,rows=0,duplicates=0,seeded=0,too_old=0,future=0,fresh=0,last_receipt=None,newest_exchange_time=None,lag_seconds=None,cursor_unchanged=0)
     def poll(self):
         if time.monotonic()-self.last_poll<6:return []
         self.last_poll=time.monotonic()
+        self.telemetry["polls"]+=1
         try:
             query="pair=XBTUSD&count=1000"+("&since="+self.cursor if self.cursor else "")
             with urllib.request.urlopen("https://api.kraken.com/0/public/Trades?"+query,timeout=5) as f:
                 cursor,rows=parse_trades(json.load(f))
             now=time.time()
             first=self.cursor is None
+            stats=self.telemetry;stats["rows"]+=len(rows);stats["last_receipt"]=now
+            if rows:
+                stats["newest_exchange_time"]=max(x.timestamp for x in rows)
+                stats["lag_seconds"]=now-stats["newest_exchange_time"]
+            stats["cursor_unchanged"]+=int(self.cursor==cursor)
             self.cursor=cursor;fresh=[]
             for x in rows:
-                if x.id<=self.last_id:continue
+                if x.id<=self.last_id:stats["duplicates"]+=1;continue
                 self.last_id=x.id
-                if not first and max(self.start,now-20)<=x.timestamp<=now+2:fresh.append(x)
+                if first:stats["seeded"]+=1
+                elif x.timestamp<max(self.start,now-20):stats["too_old"]+=1
+                elif x.timestamp>now+2:stats["future"]+=1
+                else:fresh.append(x)
+            stats["fresh"]+=len(fresh)
             self.samples+=len(fresh);self.error=""
             return fresh
         except Exception as exc:
@@ -102,6 +115,10 @@ class Agent:
     last_rejection:str=""
     invalidated_entries:int=0
     estimated_roundtrip_cost_pct:float=0.
+    cost_blocks:int=0
+    cost_status:str=""
+    gross_edge_estimate_pct:float=None
+    required_move_pct:float=None
     exit_pending_at:int=0
     exit_pending_reason:str=""
     trades:int=0
@@ -133,7 +150,7 @@ class Agent:
         # Conservative liquidation mark (estimated exit fee/slippage included).
         return self.cash+self.qty*(q.bid if q else self.last_mark_bid)*(1-self.slip_rate)*(1-self.fee_rate)
 
-    def step(self,t,h,q,market=None,gap=MAX_GAP,allow_entry=True,context=None):
+    def step(self,t,h,q,market=None,gap=MAX_GAP,allow_entry=True,context=None,cost_guard=None):
         s=ALL_BY_ID[self.family]
         m=market or s.market
         self.market_key=m
@@ -183,6 +200,9 @@ class Agent:
                     self.invalidated_entries+=1
                 elif q.spread>=.003:
                     rejection="spread too wide"
+                elif cost_guard is not None and not cost_guard():
+                    rejection="cost gate: "+self.cost_status
+                    self.cost_blocks+=1
                 elif notional<5:
                     rejection="insufficient cash"
                 elif qty>q.ask_size:
@@ -205,6 +225,8 @@ class Agent:
             self.signals+=1
             if not allow_entry:
                 self.last_action="correlated event suppressed";self.last_rejection="mechanism/market cooldown"
+            elif q.spread<.003 and cost_guard is not None and not cost_guard():
+                self.cost_blocks+=1;self.last_action="signal blocked";self.last_rejection="cost gate: "+self.cost_status
             elif q.spread<.003:
                 self.pending_at=t;self.pending_mid=q.mid
                 self.last_action="signal queued"
@@ -217,12 +239,12 @@ class Agent:
         return fill
 
 class Engine:
-    def __init__(self,root,mode="public_quote_forward_paper",expanded=False):
+    def __init__(self,root,mode="public_quote_forward_paper",expanded=False,cost_screen=False):
         if mode not in ("public_quote_forward_paper","synthetic_test"): raise ValueError("Invalid mode")
-        self.root=Path(root);self.mode=mode;self.expanded=expanded;self.router=Router()
+        self.root=Path(root);self.mode=mode;self.expanded=expanded;self.router=Router();self.cost_screen=cost_screen;self.forecasts={};self.forecast_at=None;self.cluster_report=None
         # Separate DB to avoid mixing legacy four-family experiments with new cohort.
         # Preserve existing cloud.sqlite if it survives the deploy.
-        self.db=sqlite3.connect(self.root/(("hypotheses-v5-wide.sqlite" if expanded else "hypotheses-v5.sqlite") if mode=="public_quote_forward_paper" else ("synthetic-wide.sqlite" if expanded else "synthetic.sqlite")))
+        self.db=sqlite3.connect(self.root/(("hypotheses-v5-cost.sqlite" if mode=="public_quote_forward_paper" else "synthetic-cost.sqlite") if cost_screen else (("hypotheses-v5-wide.sqlite" if expanded else "hypotheses-v5.sqlite") if mode=="public_quote_forward_paper" else ("synthetic-wide.sqlite" if expanded else "synthetic.sqlite"))))
         self.db.executescript("""create table if not exists meta(key text primary key,value text);
         create table if not exists agents(id integer primary key,payload text not null);
         create table if not exists fills(agent integer,strategy text,market text,signal_at integer,opened integer,closed integer,entry real,exit real,quantity real,net real,fees real,reason text,primary key(agent,opened));
@@ -234,6 +256,7 @@ class Engine:
         create table if not exists wide_activity(market text primary key,symbol text,evaluations integer,last_eval integer,entries integer,closed integer);
         create table if not exists wide_fill_context(agent integer,opened integer,entry_payload text,exit_payload text,primary key(agent,opened));""")
         self.db.executescript(EVOLUTION_SCHEMA)
+        self.db.executescript(COST_SCHEMA)
         with self.db:
             self.db.execute("insert or ignore into meta values ('epoch',?)",(uuid.uuid4().hex,))
         self.epoch=self.db.execute("select value from meta where key='epoch'").fetchone()[0]
@@ -311,7 +334,7 @@ class Engine:
         with self.db:self.db.execute("insert into tournament values (?,?)",(month,json.dumps(result)))
         self.tournament_month=month;self.tournament=result;return result
 
-    def routed_step(self,a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit):
+    def routed_step(self,a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit,cost_rows):
         s=ALL_BY_ID[a.family];wide=self.expanded and portable(s)
         if wide:
             if not new_wide:
@@ -320,7 +343,10 @@ class Engine:
                     if a.qty and not a.exit_pending_at:a.exit_pending_at=t;a.exit_pending_reason="wide market unavailable"
                     a.last_action="wide feed unavailable; waiting"
                 return None
-            m=self.router.market_for(s,a,scope,claimed,gates)
+            def eligible(row):
+                forecast=self.forecasts.get((parent(s),"wide",row["fee_rate"]))
+                return cost_decide(row["quote"],row["fee_rate"],row["slippage"],forecast,scope=="probe")[0]
+            m=self.router.market_for(s,a,scope,claimed,gates,eligible if self.cost_screen else None)
             if m is None:
                 a.pending_at=0;a.pending_mid=0.;a.valuation_stale=bool(a.qty)
                 if a.qty and not a.exit_pending_at:a.exit_pending_at=t;a.exit_pending_reason="selected market unavailable"
@@ -335,7 +361,17 @@ class Engine:
         if wide and a.qty and a.last_mark_at and ts-a.last_mark_at>WIDE_GAP and not a.exit_pending_at:
             a.exit_pending_at=ts;a.exit_pending_reason="gap; exit on next fresh quote"
         before=a.pending_at;entries=a.entries
-        f=a.step(ts,env,q,m,WIDE_GAP if wide else MAX_GAP,allow,ctx)
+        cadence="wide" if wide else "fast"
+        def guard():
+            forecast=self.forecasts.get((parent(s),cadence,a.fee_rate))
+            allowed,status,cost=cost_decide(q,a.fee_rate,a.slip_rate,forecast,scope=="probe")
+            a.cost_status=status;a.required_move_pct=100*cost
+            a.gross_edge_estimate_pct=100*forecast["estimate"] if forecast else None
+            return allowed
+        entry_mid=a.entry_mid
+        f=a.step(ts,env,q,m,WIDE_GAP if wide else MAX_GAP,allow,ctx,guard if self.cost_screen else None)
+        if f and self.cost_screen and entry_mid>0:
+            cost_rows.append((scope,a.id,f[4],f[5],f[3],parent(s),key[2],cadence,a.fee_rate,q.mid/entry_mid-1))
         if self.expanded and not before and a.pending_at:
             gates[key]=ts;claimed.add(key)
         if wide:
@@ -343,7 +379,7 @@ class Engine:
             if f:audit.append((a.id,f[4],json.dumps(a.entry_context),json.dumps(ctx)))
         return f
 
-    def process(self,t,quotes,trades=(),feed_error="",broad_report=None):
+    def process(self,t,quotes,trades=(),feed_error="",broad_report=None,trade_feed_stats=None):
         if t<=self.last: return None
         if set(quotes)!=set(MARKETS): raise ValueError("Incomplete quote snapshot")
         if self.last and t-self.last>MAX_GAP:self.reset_signals()
@@ -356,7 +392,9 @@ class Engine:
         h["trade_new"]=fresh
         prepare_research(h)
         shadow_hits=[a.family for a in self.probes if ALL_BY_ID[a.family].signal(h,ALL_BY_ID[a.family].market)]
-        fills=[];probe_fills=[];activity=[];audit=[]
+        fills=[];probe_fills=[];activity=[];audit=[];cost_rows=[]
+        if self.cost_screen and (self.forecast_at is None or t-self.forecast_at>=30):
+            self.forecasts=cost_estimates(self.db,t);self.forecast_at=t
         working=[Agent(**asdict(a)) for a in self.agents]
         probes=[Agent(**asdict(a)) for a in self.probes]
         gates=dict(self.cooldowns);prior_wide=self.router.last
@@ -367,7 +405,7 @@ class Engine:
             # Rotate priority; don't always award a correlated event to the lowest slot.
             offset=(t//2)%len(group)
             for a in group[offset:]+group[:offset] if self.expanded else group:
-                f=self.routed_step(a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit)
+                f=self.routed_step(a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit,cost_rows)
                 if f:results.append(f)
         idle=CAPACITY-len(working)
         def mark(a):
@@ -378,6 +416,7 @@ class Engine:
                 self.db.executemany("insert into fills values (?,?,?,?,?,?,?,?,?,?,?,?)",fills)
                 self.db.execute("insert into history values (?,?)",(t,equity))
                 self.db.executemany("insert into probe_fills values (?,?,?,?,?,?,?,?,?,?,?,?)",probe_fills)
+                self.db.executemany("insert into cost_observations values (?,?,?,?,?,?,?,?,?,?)",cost_rows)
                 if self.expanded:
                     evolution={"nominations":[],"promotions":[],"dismissed":[],"status":"paused pending matched-market holdout"}
                     self.db.executemany("insert or replace into entry_gates values (?,?,?,?)",[(sc,p,m,ts) for (sc,p,m),ts in gates.items() if self.cooldowns.get((sc,p,m))!=ts])
@@ -446,7 +485,15 @@ class Engine:
             evaluated_pairs=len(wide_activity),distinct_evaluated_assets=len({asset_for(x["symbol"]) for x in wide_activity}),evaluated_pairs_this_cycle=sum(x["last_eval"]==self.router.last for x in wide_activity) if self.router.rows else 0,
             fresh_snapshot=self.router.last,stale_positions=sum(a.valuation_stale and bool(a.qty) for a in working),
             activity=wide_activity,cooldown_seconds=COOLDOWN)
-        report=dict(mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
+        if self.cluster_report is None or t-self.cluster_report["as_of"]>=30:
+            sample=self.db.execute("select agent,strategy,market,opened,net from fills where closed>=? and closed<=? order by closed desc,agent limit 50001",(t-86400,t)).fetchall()
+            truncated=len(sample)>50000
+            cl=group_fills([dict(zip(("agent","strategy","market","opened","net"),x),side=1) for x in sample[:50000]])
+            cross={}
+            for k,v in cl.items():cross.setdefault(k[1:],[]).extend(v)
+            self.cluster_report=dict(as_of=t,window_seconds=86400,truncated=truncated,diversity=diversity_score(cl),expectancy=cluster_expectancy(cl),cross_family_expectancy=cluster_expectancy(cross))
+        cost_report=dict(enabled=self.cost_screen,cold_max_pct=100*COLD_COST_MAX,margin_pct=100*MARGIN,blocked=sum(a.cost_blocks for a in working),calibrated_groups=len(self.forecasts),forecast_as_of=self.forecast_at,observation_count=self.db.execute("select count(*) from cost_observations").fetchone()[0])
+        report=dict(opportunity_audit=self.cluster_report,cost_gate=cost_report,mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
             timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
             implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=sum(a.last_evaluated_at>0 and t-a.last_evaluated_at<=MAX_AGE for a in working) if self.expanded else len(working),markets=sorted(set(MARKETS)|{x["symbol"] for x in wide_activity}),market_expansion=expanded_report,tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
             forward_active_agents=sum(a.entries>0 for a in working) if self.mode=="public_quote_forward_paper" else 0,
@@ -455,18 +502,18 @@ class Engine:
             strategy_count_target=CAPACITY,research_equity=equity,main_equity=START,validated_agents=sum(x.get("holdout_status")=="holdout passed" for x in rows),
             main_status="cash only — allocation not implemented",events=self.events,
             closed_trades=sum(a.trades for a in working),open_positions=sum(bool(a.qty) for a in working),
-            total_fees=sum(a.fees for a in working),signals=sum(a.signals for a in working),rejected_entries=sum(a.rejected_entries for a in working),spread_blocks=sum(a.spread_blocks for a in working),forward_trade_prints=self.forward_prints,trade_feed_error=feed_error,leaderboard=rows,
+            total_fees=sum(a.fees for a in working),signals=sum(a.signals for a in working),rejected_entries=sum(a.rejected_entries for a in working),spread_blocks=sum(a.spread_blocks for a in working),forward_trade_prints=self.forward_prints,trade_feed_error=feed_error,trade_feed_stats=trade_feed_stats or {},leaderboard=rows,
             equity_history=[dict(t=s,equity=e) for s,e in self.db.execute("select * from history order by t desc limit 500").fetchall()[::-1]],
             recent_trades=recent,recent_trade_event_clusters=len(clusters),recent_trade_window_count=len(recent),
             invalidated_entries=sum(a.invalidated_entries for a in working),
             qualified_candidates=0,unqualified_research_only=True,
-            limitations=LIMITATIONS)
+            limitations=LIMITATIONS+(["Dev5 funded cold-start cost budget 1.2% break-even move; probes exempt. After 20 cluster observations spanning two hours, historical fee/cadence/parent mid-return heuristic must exceed current break-even plus 0.15 percentage points. Not a calibrated or validated forecast."] if self.cost_screen else []))
         name="forward-report.json" if self.mode=="public_quote_forward_paper" else "synthetic-report.json"
         p=self.root/name;tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(report,allow_nan=False));tmp.replace(p)
         return report
 
 def run(root):
-    engine=Engine(root,expanded=True);trade_feed=TradeFeed()
+    engine=Engine(root,expanded=True,cost_screen=True);trade_feed=TradeFeed()
     print("SWARM",RELEASE,"registry",len(REGISTRY),"reserved",CAPACITY-len(REGISTRY),"epoch",engine.epoch,flush=True)
     while True:
         try:
@@ -474,7 +521,7 @@ def run(root):
             quotes=public_quotes()
             try:broad=json.loads((Path(root)/"market-coverage-report.json").read_text())
             except (OSError,ValueError):broad=None
-            report=engine.process(int(time.time()),quotes,trades,trade_feed.error,broad)
+            report=engine.process(int(time.time()),quotes,trades,trade_feed.error,broad,dict(trade_feed.telemetry))
             if report and (report["events"]%15==1 or report["closed_trades"] and report["recent_trades"][0]["closed"]==report["market_timestamp"]):
                 print("Paper quote cycles",report["events"],"closed",report["closed_trades"],"strategies",report["implemented_strategies"],"forward_active",report["forward_active_agents"],"signals",report["signals"],"rejected",report["rejected_entries"],"prints",report["forward_trade_prints"],"probe_closed",report["evolution"]["probe_closed_trades"],"promotions",report["evolution"]["total_promotions"],"equity",round(report["research_equity"],4),"net_pnl",round(report["research_equity"]-CAPACITY*START,4),"fees",round(report["total_fees"],4),"epoch",report["epoch"],"feed_error",report["trade_feed_error"] or "none",flush=True)
         except Exception as exc:

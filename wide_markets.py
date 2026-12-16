@@ -106,7 +106,7 @@ class Router:
             self.context[m]=env
         self.last=t
         return True
-    def market_for(self,s,agent,scope,claimed,cooldowns):
+    def market_for(self,s,agent,scope,claimed,cooldowns,eligible=None):
         """Use the same observation set for every portable hypothesis; choose
         one compatible opportunity, otherwise evaluate a rotating market."""
         if agent.qty or agent.pending_at:
@@ -117,6 +117,6 @@ class Router:
         keys=keys[offset:]+keys[:offset]
         for m in keys:
             k=(scope,parent(s),self.rows[m]["asset"])
-            if k not in claimed and self.last-cooldowns.get(k,-COOLDOWN)>=COOLDOWN and s.signal(self.context[m],m):
+            if k not in claimed and self.last-cooldowns.get(k,-COOLDOWN)>=COOLDOWN and s.signal(self.context[m],m) and (eligible is None or eligible(self.rows[m])):
                 return m
         return keys[0]
