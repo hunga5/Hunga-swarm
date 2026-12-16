@@ -46,5 +46,31 @@ class MarketSurveyTests(unittest.TestCase):
             self.assertEqual(b["error"],"ValueError")
             self.assertEqual(calls,[CATALOG_URL,TICKER_URL,TICKER_URL])
 
+class ApiTests(unittest.TestCase):
+    def test_separate_read_only_reports(self):
+        import json
+        import threading
+        import urllib.request
+        from pathlib import Path
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        import dashboard
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/"market-coverage-report.json").write_text('{"discovered_pairs":4}')
+            (root/"market-research-report.json").write_text('{"qualified_candidates":0}')
+            with patch.object(dashboard,"ROOT",root):
+                server=ThreadingHTTPServer(("127.0.0.1",0),dashboard.Handler)
+                thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+                try:
+                    base=f"http://127.0.0.1:{server.server_port}"
+                    for path,key,value in [("/api/coverage","discovered_pairs",4),("/api/research","qualified_candidates",0)]:
+                        with urllib.request.urlopen(base+path) as f:
+                            self.assertEqual(json.load(f)[key],value)
+                    with urllib.request.urlopen(base+"/api/report") as f:
+                        self.assertIsNone(json.load(f))
+                finally:
+                    server.shutdown();server.server_close();thread.join()
+
 if __name__=="__main__":
     unittest.main()

@@ -9,17 +9,17 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
     def do_GET(self):
         path=urlsplit(self.path).path
-        if path in ('/api/report','/api/coverage'):
-            name='forward-report.json' if path=='/api/report' else 'market-coverage-report.json'
+        if path in ('/api/report','/api/coverage','/api/research'):
+            name={'/api/report':'forward-report.json','/api/coverage':'market-coverage-report.json','/api/research':'market-research-report.json'}[path]
             try: body=json.dumps(json.loads((ROOT/name).read_text()),allow_nan=False).encode()
             except (OSError,ValueError): body=b'null'
             kind='application/json'
         elif path=='/': body=(ROOT/'dashboard.html').read_bytes(); kind='text/html; charset=utf-8'
         else: self.send_error(404); return
-        compressed=path in ('/api/report','/api/coverage') and 'gzip' in self.headers.get('Accept-Encoding','').lower()
+        compressed=path in ('/api/report','/api/coverage','/api/research') and 'gzip' in self.headers.get('Accept-Encoding','').lower()
         if compressed:body=gzip.compress(body,compresslevel=3)
         self.send_response(200); self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store')
-        if path in ('/api/report','/api/coverage'):self.send_header('Vary','Accept-Encoding')
+        if path in ('/api/report','/api/coverage','/api/research'):self.send_header('Vary','Accept-Encoding')
         if compressed:self.send_header('Content-Encoding','gzip')
         self.send_header('Content-Length',str(len(body))); self.end_headers()
         if self.command!='HEAD': self.wfile.write(body)

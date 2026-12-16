@@ -40,6 +40,11 @@ def parse_quote(row):
     return bid,ask,mid,100*(ask-bid)/mid
 
 
+def positive_size(x):
+    try:return finite_positive(x)
+    except (TypeError,ValueError,IndexError,KeyError,OverflowError):return None
+
+
 def build_report(catalog,tickers,now,previous=None,catalog_at=0,error=""):
     previous=previous or {}
     prev_time=previous.get("observed_at",0)
@@ -50,13 +55,16 @@ def build_report(catalog,tickers,now,previous=None,catalog_at=0,error=""):
         row={"id":ident,"symbol":meta.get("wsname") or meta.get("altname") or ident,
              "base":meta.get("base") or None,"quote":meta.get("quote") or None,
              "venue_status":meta.get("status") or "unknown","observed_at":None,"scan_state":"missing ticker",
-             "bid":None,"ask":None,"mid":None,"spread_pct":None,"change_pct":None}
+             "bid":None,"ask":None,"bid_size":None,"ask_size":None,"mid":None,"spread_pct":None,"change_pct":None}
         if error:
             row["scan_state"]="feed failure"
         elif ident in tickers:
             try:
                 bid,ask,mid,spread=parse_quote(tickers[ident])
-                row.update(bid=bid,ask=ask,mid=mid,spread_pct=spread,observed_at=now,scan_state="quote observed")
+                tick=tickers[ident]
+                row.update(bid=bid,ask=ask,mid=mid,
+                           bid_size=positive_size(tick["b"][2]) if len(tick["b"])>2 else None,
+                           ask_size=positive_size(tick["a"][2]) if len(tick["a"])>2 else None,spread_pct=spread,observed_at=now,scan_state="quote observed")
                 prior=prev_rows.get(ident,{}).get("mid")
                 if prior and 0<now-prev_time<=MAX_CHANGE_GAP:
                     row["change_pct"]=100*(mid/prior-1)
@@ -109,12 +117,17 @@ class Survey:
 
 
 def run(root):
-    survey=Survey(root)
+    from broad_research import BroadResearch
+    survey=Survey(root);research=BroadResearch(root)
     while True:
         try:
-            survey.cycle()
-        except OSError as exc:
-            print("Market survey persistence error",type(exc).__name__,flush=True)
+            result=survey.cycle()
+            research.publish(research.process(result))
+        except Exception as exc:
+            print("Market survey/research error",type(exc).__name__,flush=True)
+            # Report the fault; do not present a stale research file as fresh.
+            try:research.publish({"observed_at":int(time.time()),"error":type(exc).__name__,"hypotheses":[],"recent_outcomes":[]})
+            except OSError:pass
         time.sleep(POLL_SECONDS)
 
 
