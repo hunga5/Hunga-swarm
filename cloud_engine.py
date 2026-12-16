@@ -6,16 +6,19 @@ from collections import deque
 from dataclasses import dataclass, asdict
 from strategies import BTC, ETH, SOL, XRP, ADA, DOT, MARKETS, Quote, Trade, REGISTRY, BASE_REGISTRY, SHADOW_REGISTRY, BY_ID, ALL_BY_ID, EVOLUTION_POOL, PROBE_ID, prepare_research
 from evolution import SCHEMA as EVOLUTION_SCHEMA, advance as evolution_advance
+from wide_markets import Router, portable, parent, asset_for, COOLDOWN, MAX_AGE, MAX_GAP as WIDE_GAP
 
 FEE=.004
 SLIP=.0003
 START=500.
 CAPACITY=1000
 MAX_GAP=20
-RELEASE="evolution-v5-dev3"
+RELEASE="evolution-v5-dev4"
 LIMITATIONS=[
-    "V5 development build: pre-fill revalidation, telemetry, broad quote survey and separate market-wide shadow experiments; no proven positive expectancy, no full-market funded strategy execution, and no cost-qualified candidates yet.",
-    "Public Kraken REST quotes for six GBP spot assets and fresh BTC/USD execution flow. Quote timestamps are local receipt times.",
+    "V5 dev4: compatible local-quote programs route over fresh online GBP/USD/EUR spot pairs; other programs retain their original market dependencies. No cost-qualified candidates or proven positive expectancy.",
+    "Fast Kraken REST quotes for six GBP pairs plus 30-second wide survey snapshots; quote timestamps are local receipt. One preferred supported fiat pair per asset; same-snapshot FX only.",
+    "Wide execution uses GBP-equivalent bid/ask with displayed FX depth and modeled extra fee/slippage per non-GBP leg. Converted signals include FX movement. Wide and fast cadence are not directly comparable.",
+    "One queued entry per mechanism and market per 5-minute cooldown in each cohort; this reduces repeated events, not proof of statistical independence. Wide promotion disabled pending matched-market holdout.",
     "Spot long-only simulated next-quote entries and exits; no perpetual, leveraged or real orders.",
     "Assumed 0.4% taker fee and 0.03% additional slippage per side, plus quoted spread; not guaranteed live costs.",
     "Top-of-book displayed size is a cap, not a guarantee of fill. Agents do not compete for simulated liquidity.",
@@ -117,32 +120,48 @@ class Agent:
     generation_trades_start:int=0
     generation_realized_start:float=0.
     generation_entries_start:int=0
+    market_key:str=""
+    market_symbol:str=""
+    last_mark_bid:float=0.
+    last_mark_at:int=0
+    fee_rate:float=FEE
+    slip_rate:float=SLIP
+    entry_context:dict=None
+    valuation_stale:bool=False
 
     def equity(self,q):
         # Conservative liquidation mark (estimated exit fee/slippage included).
-        return self.cash+self.qty*q.bid*(1-SLIP)*(1-FEE)
+        return self.cash+self.qty*(q.bid if q else self.last_mark_bid)*(1-self.slip_rate)*(1-self.fee_rate)
 
-    def step(self,t,h,q):
+    def step(self,t,h,q,market=None,gap=MAX_GAP,allow_entry=True,context=None):
         s=ALL_BY_ID[self.family]
+        m=market or s.market
+        self.market_key=m
+        self.market_symbol=(context or {}).get("symbol",m)
+        self.last_mark_bid=q.bid;self.last_mark_at=t;self.valuation_stale=False
+        if not self.qty and not self.pending_at:
+            self.fee_rate=(context or {}).get("fee_rate",FEE)
+            self.slip_rate=(context or {}).get("slippage",SLIP)
+        fee_rate=self.fee_rate;slip=self.slip_rate
         fill=None
         self.evaluated+=1
         self.last_evaluated_at=t
         self.last_action="monitoring position" if self.qty else "evaluating"
-        self.estimated_roundtrip_cost_pct=100*(1-q.bid*(1-SLIP)*(1-FEE)/(q.ask*(1+SLIP)*(1+FEE)))
+        self.estimated_roundtrip_cost_pct=100*(1-q.bid*(1-slip)*(1-fee_rate)/(q.ask*(1+slip)*(1+fee_rate)))
         if self.qty:
             if self.exit_pending_at and t>self.exit_pending_at and q.bid_size>=self.qty:
-                p=q.bid*(1-SLIP);fee=self.qty*p*FEE
+                p=q.bid*(1-slip);fee=self.qty*p*fee_rate
                 net=self.qty*(p-self.entry)-fee-self.entry_fee
                 self.cash+=self.qty*p-fee;self.fees+=fee;self.trades+=1;self.realized+=net
                 self.wins+=int(net>0);self.losses+=int(net<0)
-                fill=(self.id,self.family,s.market,self.signal_at,self.opened,t,self.entry,p,self.qty,net,self.entry_fee+fee,self.exit_pending_reason)
+                fill=(self.id,self.family,self.market_symbol,self.signal_at,self.opened,t,self.entry,p,self.qty,net,self.entry_fee+fee,self.exit_pending_reason)
                 self.qty=0.;self.pending_at=0;self.pending_mid=0.;self.exit_pending_at=0;self.exit_pending_reason=""
                 self.last_action="closed position"
             elif not self.exit_pending_at:
-                estimated=q.bid*(1-SLIP)*(1-FEE)/(self.entry*(1+FEE))-1
+                estimated=q.bid*(1-slip)*(1-fee_rate)/(self.entry*(1+fee_rate))-1
                 adverse=q.mid/self.entry_mid-1
                 reason=("stop" if adverse<=-s.stop else "target" if estimated>=s.target else
-                        "time" if t-self.opened>=s.hold_seconds else "thesis invalidated" if s.invalidated(h,s.market,self.entry_mid) else "")
+                        "time" if t-self.opened>=s.hold_seconds else "thesis invalidated" if s.invalidated(h,m,self.entry_mid) else "")
                 if reason:
                     self.exit_pending_at=t;self.exit_pending_reason=reason
                     self.last_action="exit queued"
@@ -150,16 +169,16 @@ class Agent:
             # Signal was generated at a strictly earlier quote. Cancel on stale
             # signal, abnormally wide spread or insufficient displayed size.
             if t>self.pending_at:
-                p=q.ask*(1+SLIP)
-                notional=min(50.,self.cash*s.max_fraction)/(1+FEE)
+                p=q.ask*(1+slip)
+                notional=min(50.,self.cash*s.max_fraction)/(1+fee_rate)
                 qty=notional/p
                 # Reject a thesis which already failed before entering. Do not
                 # require an impulse signal to repeat; it is an event, not a state.
-                if t-self.pending_at>MAX_GAP:
+                if t-self.pending_at>gap:
                     rejection="stale signal"
                 elif self.pending_mid<=0:
                     rejection="missing signal reference"
-                elif q.mid/self.pending_mid-1<=-s.stop or s.invalidated(h,s.market,self.pending_mid):
+                elif q.mid/self.pending_mid-1<=-s.stop or s.invalidated(h,m,self.pending_mid):
                     rejection="thesis invalidated before entry"
                     self.invalidated_entries+=1
                 elif q.spread>=.003:
@@ -171,10 +190,10 @@ class Agent:
                 else:
                     rejection=""
                 if not rejection:
-                    fee=notional*FEE
+                    fee=notional*fee_rate
                     self.qty=qty;self.cash-=notional+fee;self.entry=p;self.entry_fee=fee
                     self.entry_mid=q.mid;self.opened=t;self.signal_at=self.pending_at
-                    self.entries+=1;self.fees+=fee
+                    self.entries+=1;self.fees+=fee;self.entry_context=context
                     self.last_action="opened unqualified paper experiment"
                     self.last_rejection=""
                 else:
@@ -182,9 +201,11 @@ class Agent:
                     self.last_action="entry rejected"
                     self.last_rejection=rejection
                 self.pending_at=0;self.pending_mid=0.
-        elif s.signal(h,s.market):
+        elif s.signal(h,m):
             self.signals+=1
-            if q.spread<.003:
+            if not allow_entry:
+                self.last_action="correlated event suppressed";self.last_rejection="mechanism/market cooldown"
+            elif q.spread<.003:
                 self.pending_at=t;self.pending_mid=q.mid
                 self.last_action="signal queued"
             else:
@@ -196,19 +217,22 @@ class Agent:
         return fill
 
 class Engine:
-    def __init__(self,root,mode="public_quote_forward_paper"):
+    def __init__(self,root,mode="public_quote_forward_paper",expanded=False):
         if mode not in ("public_quote_forward_paper","synthetic_test"): raise ValueError("Invalid mode")
-        self.root=Path(root);self.mode=mode
+        self.root=Path(root);self.mode=mode;self.expanded=expanded;self.router=Router()
         # Separate DB to avoid mixing legacy four-family experiments with new cohort.
         # Preserve existing cloud.sqlite if it survives the deploy.
-        self.db=sqlite3.connect(self.root/("hypotheses-v5.sqlite" if mode=="public_quote_forward_paper" else "synthetic.sqlite"))
+        self.db=sqlite3.connect(self.root/(("hypotheses-v5-wide.sqlite" if expanded else "hypotheses-v5.sqlite") if mode=="public_quote_forward_paper" else ("synthetic-wide.sqlite" if expanded else "synthetic.sqlite")))
         self.db.executescript("""create table if not exists meta(key text primary key,value text);
         create table if not exists agents(id integer primary key,payload text not null);
         create table if not exists fills(agent integer,strategy text,market text,signal_at integer,opened integer,closed integer,entry real,exit real,quantity real,net real,fees real,reason text,primary key(agent,opened));
         create table if not exists history(t integer primary key,equity real not null);
         create table if not exists tournament(month text primary key,payload text not null);
         create table if not exists shadow_hypotheses(id text primary key,observations integer not null);
-        create index if not exists fills_closed_agent on fills(closed,agent);""")
+        create index if not exists fills_closed_agent on fills(closed,agent);
+        create table if not exists entry_gates(scope text,parent text,market text,t integer,primary key(scope,parent,market));
+        create table if not exists wide_activity(market text primary key,symbol text,evaluations integer,last_eval integer,entries integer,closed integer);
+        create table if not exists wide_fill_context(agent integer,opened integer,entry_payload text,exit_payload text,primary key(agent,opened));""")
         self.db.executescript(EVOLUTION_SCHEMA)
         with self.db:
             self.db.execute("insert or ignore into meta values ('epoch',?)",(uuid.uuid4().hex,))
@@ -241,14 +265,20 @@ class Engine:
         self.trade_history=deque(maxlen=100);self.last_trade_id=-1;self.forward_prints=0
         self.tournament_month=None;self.tournament={}
         self.shadow_counts=dict(self.db.execute("select id,observations from shadow_hypotheses"))
+        self.cooldowns={(scope,p,m):t for scope,p,m,t in self.db.execute("select * from entry_gates")}
+        self.router.last=int(self.db.execute("select coalesce((select value from meta where key='wide_last'),0)").fetchone()[0])
+        for a in self.agents+self.probes:
+            if expanded and portable(ALL_BY_ID[a.family]) and a.qty:
+                a.valuation_stale=True;a.exit_pending_at=max(1,self.last);a.exit_pending_reason="restart; await fresh market quote"
 
     @staticmethod
     def make_probe(s):return Agent(PROBE_ID[s.id],s.id)
 
-    def reset_signals(self):
+    def reset_signals(self,include_wide=False):
         for h in self.hist.values():h.clear()
         self.trade_history.clear()
-        for a in self.agents+self.probes:a.pending_at=0;a.pending_mid=0.
+        for a in self.agents+self.probes:
+            if include_wide or not self.expanded or not portable(ALL_BY_ID[a.family]):a.pending_at=0;a.pending_mid=0.
 
     def monthly_tournament(self,month):
         if self.tournament_month==month:return self.tournament
@@ -281,7 +311,39 @@ class Engine:
         with self.db:self.db.execute("insert into tournament values (?,?)",(month,json.dumps(result)))
         self.tournament_month=month;self.tournament=result;return result
 
-    def process(self,t,quotes,trades=(),feed_error=""):
+    def routed_step(self,a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit):
+        s=ALL_BY_ID[a.family];wide=self.expanded and portable(s)
+        if wide:
+            if not new_wide:
+                if not self.router.rows or (a.last_mark_at and t-a.last_mark_at>MAX_AGE):
+                    a.pending_at=0;a.pending_mid=0.;a.valuation_stale=bool(a.qty)
+                    if a.qty and not a.exit_pending_at:a.exit_pending_at=t;a.exit_pending_reason="wide market unavailable"
+                    a.last_action="wide feed unavailable; waiting"
+                return None
+            m=self.router.market_for(s,a,scope,claimed,gates)
+            if m is None:
+                a.pending_at=0;a.pending_mid=0.;a.valuation_stale=bool(a.qty)
+                if a.qty and not a.exit_pending_at:a.exit_pending_at=t;a.exit_pending_reason="selected market unavailable"
+                a.last_action="selected market unavailable"
+                return None
+            row=self.router.rows[m];env=self.router.context[m];q=row["quote"];ts=self.router.last
+            ctx={k:v for k,v in row.items() if k!="quote"}
+        else:
+            m=s.market;env=h;q=quotes[m];ts=t;ctx=None
+        key=(scope,parent(s),asset_for((ctx or {}).get("symbol",m)))
+        allow=not self.expanded or (key not in claimed and ts-gates.get(key,-COOLDOWN)>=COOLDOWN)
+        if wide and a.qty and a.last_mark_at and ts-a.last_mark_at>WIDE_GAP and not a.exit_pending_at:
+            a.exit_pending_at=ts;a.exit_pending_reason="gap; exit on next fresh quote"
+        before=a.pending_at;entries=a.entries
+        f=a.step(ts,env,q,m,WIDE_GAP if wide else MAX_GAP,allow,ctx)
+        if self.expanded and not before and a.pending_at:
+            gates[key]=ts;claimed.add(key)
+        if wide:
+            if scope=="funded":activity.append((m,row["symbol"],1,ts,a.entries-entries,int(f is not None)))
+            if f:audit.append((a.id,f[4],json.dumps(a.entry_context),json.dumps(ctx)))
+        return f
+
+    def process(self,t,quotes,trades=(),feed_error="",broad_report=None):
         if t<=self.last: return None
         if set(quotes)!=set(MARKETS): raise ValueError("Incomplete quote snapshot")
         if self.last and t-self.last>MAX_GAP:self.reset_signals()
@@ -294,32 +356,44 @@ class Engine:
         h["trade_new"]=fresh
         prepare_research(h)
         shadow_hits=[a.family for a in self.probes if ALL_BY_ID[a.family].signal(h,ALL_BY_ID[a.family].market)]
-        fills=[]
-        # Stage state separately: transaction failure cannot advance memory/accounting.
+        fills=[];probe_fills=[];activity=[];audit=[]
         working=[Agent(**asdict(a)) for a in self.agents]
-        for a in working:
-            f=a.step(t,h,quotes[ALL_BY_ID[a.family].market])
-            if f:fills.append(f)
         probes=[Agent(**asdict(a)) for a in self.probes]
-        probe_fills=[]
-        for a in probes:
-            f=a.step(t,h,quotes[ALL_BY_ID[a.family].market])
-            if f:probe_fills.append(f)
+        gates=dict(self.cooldowns);prior_wide=self.router.last
+        new_wide=self.router.ingest(broad_report,t,{a.market_key for a in working+probes if a.qty or a.pending_at}) if self.expanded else False
+        claimed={(scope,parent(ALL_BY_ID[a.family]),asset_for(a.market_symbol or ALL_BY_ID[a.family].market))
+                 for scope,group in (("funded",working),("probe",probes)) for a in group if a.qty or a.pending_at}
+        for scope,group,results in (("funded",working,fills),("probe",probes,probe_fills)):
+            # Rotate priority; don't always award a correlated event to the lowest slot.
+            offset=(t//2)%len(group)
+            for a in group[offset:]+group[:offset] if self.expanded else group:
+                f=self.routed_step(a,t,h,quotes,scope,new_wide,claimed,gates,activity,audit)
+                if f:results.append(f)
         idle=CAPACITY-len(working)
-        equity=sum(a.equity(quotes[ALL_BY_ID[a.family].market]) for a in working)+idle*START
+        def mark(a):
+            return a.equity(None if self.expanded and portable(ALL_BY_ID[a.family]) else quotes[ALL_BY_ID[a.family].market])
+        equity=sum(map(mark,working))+idle*START
         try:
             with self.db:
                 self.db.executemany("insert into fills values (?,?,?,?,?,?,?,?,?,?,?,?)",fills)
                 self.db.execute("insert into history values (?,?)",(t,equity))
                 self.db.executemany("insert into probe_fills values (?,?,?,?,?,?,?,?,?,?,?,?)",probe_fills)
-                evolution,probes=evolution_advance(self.db,t,working,probes,EVOLUTION_POOL,ALL_BY_ID,self.make_probe)
+                if self.expanded:
+                    evolution={"nominations":[],"promotions":[],"dismissed":[],"status":"paused pending matched-market holdout"}
+                    self.db.executemany("insert or replace into entry_gates values (?,?,?,?)",[(sc,p,m,ts) for (sc,p,m),ts in gates.items() if self.cooldowns.get((sc,p,m))!=ts])
+                    self.db.executemany("insert into wide_activity values (?,?,?,?,?,?) on conflict(market) do update set evaluations=evaluations+excluded.evaluations,last_eval=excluded.last_eval,entries=entries+excluded.entries,closed=closed+excluded.closed",activity)
+                    self.db.executemany("insert into wide_fill_context values (?,?,?,?)",audit)
+                    self.db.execute("insert or replace into meta values ('wide_last',?)",(str(self.router.last),))
+                else:
+                    evolution,probes=evolution_advance(self.db,t,working,probes,EVOLUTION_POOL,ALL_BY_ID,self.make_probe)
                 self.db.executemany("insert or replace into evolution_probes values (?,?,1)",[(a.family,json.dumps(asdict(a),allow_nan=False)) for a in probes])
                 self.db.executemany("insert or replace into agents values (?,?)",[(a.id,json.dumps(asdict(a),allow_nan=False)) for a in working])
                 self.db.executemany("insert into shadow_hypotheses values (?,1) on conflict(id) do update set observations=observations+1",[(x,) for x in shadow_hits])
         except Exception:
-            self.reset_signals()
+            self.router=Router();self.router.last=prior_wide
+            self.reset_signals(include_wide=True)
             raise
-        self.agents=working;self.probes=probes;self.last=t;self.events+=1
+        self.agents=working;self.probes=probes;self.cooldowns=gates;self.last=t;self.events+=1
         for x in shadow_hits:self.shadow_counts[x]=self.shadow_counts.get(x,0)+1
         if fresh:
             self.last_trade_id=fresh[-1].id;self.forward_prints+=len(fresh);self.trade_history.extend(fresh)
@@ -332,13 +406,13 @@ class Engine:
             s=ALL_BY_ID[a.family]
             current_trades=a.trades-a.generation_trades_start
             current_net=a.realized-a.generation_realized_start
-            rows.append(dict(asdict(a),market=s.market,hypothesis=s.hypothesis,data_requirements=s.data,
+            rows.append(dict(asdict(a),market=a.market_symbol or s.market,market_scope="wide" if self.expanded and portable(s) else "fixed",hypothesis=s.hypothesis,data_requirements=s.data,
                              entry_rule=s.entry,exit_rule=s.exit,hold=s.hold_seconds,stop=s.stop,target=s.target,stop_basis="midquote adverse move",target_basis="estimated net return",
                              status="implemented",cost_qualification="unqualified research; no forecast validated",strategy_kind=s.kind,base_id=s.base_id or s.id,conditions=list(s.conditions),
                              current_trades=current_trades,current_realized=current_net,current_entries=a.entries-a.generation_entries_start,
                              competition_score=current_net/(current_trades+20),evidence_status="sample ready" if current_trades>=20 else "collecting evidence",
                              holdout_status="holdout passed" if tournament.get("passed_strategies",{}).get(str(a.id))==a.family else "frozen holdout" if tournament.get("selected_strategies",{}).get(str(a.id))==a.family else "research",
-                             equity=a.equity(quotes[s.market]),monthly_realized=monthly.get(a.id,0.)))
+                             equity=mark(a),monthly_realized=monthly.get(a.id,0.)))
         # Rank by closed, fee-adjusted P&L per trade with shrinkage toward zero.
         # A score improves only through actual results; sparse / untested agents
         # are separated from the evidence-qualified leaderboard.
@@ -355,7 +429,7 @@ class Engine:
               probe_open_positions=sum(bool(a.qty) for a in probes),
               probe_closed_trades=self.db.execute("select count(*) from probe_fills").fetchone()[0],
               probe_realized=self.db.execute("select coalesce(sum(net),0) from probe_fills").fetchone()[0],
-              probe_leaders=[dict(strategy=a.family,net=a.realized,trades=a.trades,equity=a.equity(quotes[ALL_BY_ID[a.family].market])) for a in probe_leaders[:10]])
+              probe_leaders=[dict(strategy=a.family,net=a.realized,trades=a.trades,equity=mark(a)) for a in probe_leaders[:10]])
         # Preserve per-account fills; count correlated events separately in the report window.
         recent=[]
         clusters=set()
@@ -366,9 +440,15 @@ class Engine:
                      thesis=identity.hypothesis,entry_rule=identity.entry,exit_rule=identity.exit)
             clusters.add((f["base_id"],f["market"],f["signal_at"]))
             recent.append(f)
+        wide_activity=[dict(zip(("market","symbol","evaluations","last_eval","entries","closed"),x)) for x in self.db.execute("select * from wide_activity order by market")]
+        expanded_report=dict(self.router.stats,enabled=self.expanded,portable_funded=sum(portable(ALL_BY_ID[a.family]) for a in working) if self.expanded else 0,
+            portable_probes=sum(portable(ALL_BY_ID[a.family]) for a in probes) if self.expanded else 0,
+            evaluated_pairs=len(wide_activity),distinct_evaluated_assets=len({asset_for(x["symbol"]) for x in wide_activity}),evaluated_pairs_this_cycle=sum(x["last_eval"]==self.router.last for x in wide_activity) if self.router.rows else 0,
+            fresh_snapshot=self.router.last,stale_positions=sum(a.valuation_stale and bool(a.qty) for a in working),
+            activity=wide_activity,cooldown_seconds=COOLDOWN)
         report=dict(mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
             timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
-            implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=len(working),markets=list(MARKETS),tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
+            implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY),conditional_challengers=len(working)-len(BASE_REGISTRY),reserved_agents=idle,evaluated_agents=sum(a.last_evaluated_at>0 and t-a.last_evaluated_at<=MAX_AGE for a in working) if self.expanded else len(working),markets=sorted(set(MARKETS)|{x["symbol"] for x in wide_activity}),market_expansion=expanded_report,tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
             forward_active_agents=sum(a.entries>0 for a in working) if self.mode=="public_quote_forward_paper" else 0,
             current_strategy_forward_active=sum(a.entries>a.generation_entries_start for a in working) if self.mode=="public_quote_forward_paper" else 0,
             closed_strategy_count=sum(a.trades>0 for a in working),
@@ -386,13 +466,15 @@ class Engine:
         return report
 
 def run(root):
-    engine=Engine(root);trade_feed=TradeFeed()
+    engine=Engine(root,expanded=True);trade_feed=TradeFeed()
     print("SWARM",RELEASE,"registry",len(REGISTRY),"reserved",CAPACITY-len(REGISTRY),"epoch",engine.epoch,flush=True)
     while True:
         try:
             trades=trade_feed.poll()
             quotes=public_quotes()
-            report=engine.process(int(time.time()),quotes,trades,trade_feed.error)
+            try:broad=json.loads((Path(root)/"market-coverage-report.json").read_text())
+            except (OSError,ValueError):broad=None
+            report=engine.process(int(time.time()),quotes,trades,trade_feed.error,broad)
             if report and (report["events"]%15==1 or report["closed_trades"] and report["recent_trades"][0]["closed"]==report["market_timestamp"]):
                 print("Paper quote cycles",report["events"],"closed",report["closed_trades"],"strategies",report["implemented_strategies"],"forward_active",report["forward_active_agents"],"signals",report["signals"],"rejected",report["rejected_entries"],"prints",report["forward_trade_prints"],"probe_closed",report["evolution"]["probe_closed_trades"],"promotions",report["evolution"]["total_promotions"],"equity",round(report["research_equity"],4),"net_pnl",round(report["research_equity"]-CAPACITY*START,4),"fees",round(report["total_fees"],4),"epoch",report["epoch"],"feed_error",report["trade_feed_error"] or "none",flush=True)
         except Exception as exc:

@@ -1,10 +1,10 @@
 # SWARM Evolution V5 development build
 
-**Not a release candidate. No evidence of profitability. Six-market funded paper strategies remain the baseline; broad market surveillance and three distinct market-wide shadow hypotheses are separate from that cohort.** Keep this branch in its own extracted folder. V5 creates a new `hypotheses-v5.sqlite` and does not migrate or alter V4's `hypotheses.sqlite`. Do not copy V4 data into the V5 ledger. The V5 local dashboard defaults to http://localhost:8766 (V4 uses 8765) and binds only to 127.0.0.1.
+**Dev4 is a development build, not a release candidate. It expands compatible funded paper execution beyond the original six markets. No evidence of profitability.** Keep this branch in its own extracted folder. Dev4 creates a new `hypotheses-v5-wide.sqlite` and does not overwrite Dev3's `hypotheses-v5.sqlite` and does not migrate or alter V4's `hypotheses.sqlite`. Do not copy V4 or Dev3 data into the wide ledger. The V5 local dashboard defaults to http://localhost:8766 (V4 uses 8765) and binds only to 127.0.0.1.
 
 New dev1/dev2 changes: pre-fill thesis revalidation, per-agent evaluation/activity/rejection telemetry, full-precision execution prices, separate paper P&L view, fee and pre-fee execution P&L diagnostics, related-event cluster counts and a public Kraken market survey (all catalog pairs and available tickers, 30-second batch observations). Survey coverage is not full-market funded strategy execution. The separate momentum/selloff-rebound/liquidity-replenishment shadow engine evaluates online observed pairs with displayed depth, stores 24 hours of quote inputs and persists unitless results in its own local market-research-v5.sqlite. These research trades are not cost-qualified. Market-wide shadow outcomes use quote-currency percentage returns rather than GBP account P&L, and do not constitute independent or calibrated evidence. Full strategy expansion, independent experimental learning, calibrated return forecasts and Windows live verification remain release blockers.
 
-Tests: `py -3 -m unittest -q test_swarm test_v5_guard test_market_survey test_broad_research test_research_replay`. All trades are paper-only. For dev testing use the usual dashboard.py in this branch's separate folder, never concurrently against the same ledger. See V5-ACCEPTANCE.md and V4-CHURN-AUDIT.md.
+Tests: `py -3 -m unittest -q test_swarm test_v5_guard test_market_survey test_broad_research test_research_replay test_wide_markets`. All trades are paper-only. For dev testing use the usual dashboard.py in this branch's separate folder, never concurrently against the same ledger. See V5-ACCEPTANCE.md and V4-CHURN-AUDIT.md.
 
 ## Dev3 chronological replay and activity
 
@@ -26,7 +26,7 @@ Run with Python 3.10+ using the standard library. No private exchange credential
 
 Windows: extract this repository to a persistent folder, open Terminal there and run `py -3 dashboard.py`. Open http://localhost:8766 for this development branch. Keep the computer awake and the terminal open. On Linux/macOS use `python3 dashboard.py`.
 
-**Keep your SQLite ledger**: `hypotheses-v5.sqlite` stores this branch's forward account state, paper fills, evolution trials, archived incumbent generations and chronological reviews. Do not delete it or replace the folder when upgrading. Stop the process before copying the database or applying new source files. Do not upload your ledger to GitHub. Free Render local storage is ephemeral, and the service sleeps; logs include aggregate P&L snapshots but are not a durable full ledger.
+**Keep your SQLite ledger**: `hypotheses-v5-wide.sqlite` stores this branch's forward account state, paper fills, evolution trials, archived incumbent generations and chronological reviews. Do not delete it or replace the folder when upgrading. Stop the process before copying the database or applying new source files. Do not upload your ledger to GitHub. Free Render local storage is ephemeral, and the service sleeps; logs include aggregate P&L snapshots but are not a durable full ledger.
 
 ## Autonomous research
 
@@ -39,3 +39,11 @@ The monthly research holdout is separate and binds to strategy identity. Main £
 Run tests: `py -3 -m unittest -q test_swarm.py` or `python3 -m unittest -q test_swarm.py`.
 
 For the dev3 engineering and verification record, see V5-DEV3-STATUS.md.
+
+## Dev4: funded wide-market execution
+
+The 201 funded and 20 probe programs whose base hypotheses and conditions require only their own market's quotes may choose from the shared 30-second Kraken survey. Other programs still use their original six fast GBP markets and BTC/USD execution input; they are not silently retargeted. All eligible pairs are scanned for portable base events; each portable account evaluates at most one market per new snapshot, choosing an available matching hypothesis or rotating through eligible assets. A position or pending entry remains bound to its original pair. Shared parent/asset cooldown (five minutes) and one outstanding entry per parent/asset within a cohort prevent duplicate clones; continued signals may trigger again after cooldown. Probe and funded claims are separate. No increased trade quota.
+
+Select one online GBP, USD or EUR pair per asset (GBP first) with valid observed bid, ask and displayed sizes. Convert non-GBP to GBP using the same survey's actual GBP cross bid/ask and displayed depth; reject missing conversion and unsupported quote currencies. The simulator assumes 0.4% fee / 0.03% extra slippage per leg, two legs for non-GBP; FX effects are modeled, not live orders. Market prices and trade accounting are GBP-equivalent. Retain original pair for exits even if a preferred pair changes. A missing/stale quote cancels pending entry and queues a fresh-observation exit, marking open positions at their last known bid and flagging stale valuation. Never fabricate fills. Conversion context is stored in the SQLite closed-fill audit table. Funded wide evaluations, actual entries and closed fills per pair are shown under Markets, distinct from survey coverage.
+
+The wider execution cadence and market-routing selection create a new strategy experiment. Automatic promotions are deliberately paused on the expanded ledger until matched-market, chronological holdout methodology is implemented. Monthly research status remains non-qualified; no main portfolio allocation. Dev3 and V4 ledgers are unchanged. Run the branch in a separate folder on localhost:8766 after stopping a previous instance on that port. No Render deployment.
