@@ -164,6 +164,26 @@ class TradeFlowTests(unittest.TestCase):
             f.last_poll=0;self.assertEqual([x.id for x in f.poll()],[2])
             f.last_poll=0;self.assertEqual(f.poll(),[])
 
+    def test_trade_feed_reanchors_stale_cursor_without_replaying_seed(self):
+        import io,time
+        now=time.time()
+        def raw(t,ident,cursor):
+            return io.BytesIO(json.dumps({"error":[],"result":{"XXBTZUSD":[
+                ["100",".01",t,"b","m","",ident]],"last":cursor}}).encode())
+        f=TradeFeed();f.start=now-1000;f.cursor="1000"
+        with patch("cloud_engine.urllib.request.urlopen",side_effect=[
+                raw(now-700,1,"1001"),raw(now,2,"1002"),raw(now,3,"1003")]) as http:
+            self.assertEqual(f.poll(),[])
+            self.assertIsNone(f.cursor)
+            self.assertEqual(f.error,"stale_trade_feed_reseed")
+            self.assertEqual(f.telemetry["stale_reseeds"],1)
+            f.last_poll=0;self.assertEqual(f.poll(),[])
+            self.assertNotIn("since=",http.call_args.args[0])
+            f.last_poll=0;self.assertEqual([x.id for x in f.poll()],[3])
+            self.assertEqual(f.samples,1)
+            self.assertEqual(f.error,"")
+
+
 class CompetitionTests(unittest.TestCase):
     def test_all_agents_distinct_boolean_programs(self):
         self.assertEqual(len(REGISTRY),1000)

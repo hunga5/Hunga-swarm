@@ -65,7 +65,7 @@ class TradeFeed:
     def __init__(self):
         self.cursor=None;self.last_id=-1;self.last_poll=0
         self.start=time.time();self.error="";self.samples=0
-        self.telemetry=dict(polls=0,rows=0,duplicates=0,seeded=0,too_old=0,future=0,fresh=0,last_receipt=None,newest_exchange_time=None,lag_seconds=None,cursor_unchanged=0)
+        self.telemetry=dict(polls=0,rows=0,duplicates=0,seeded=0,too_old=0,future=0,fresh=0,last_receipt=None,newest_exchange_time=None,lag_seconds=None,cursor_unchanged=0,stale_reseeds=0)
     def poll(self):
         if time.monotonic()-self.last_poll<6:return []
         self.last_poll=time.monotonic()
@@ -81,6 +81,15 @@ class TradeFeed:
                 stats["newest_exchange_time"]=max(x.timestamp for x in rows)
                 stats["lag_seconds"]=now-stats["newest_exchange_time"]
             stats["cursor_unchanged"]+=int(self.cursor==cursor)
+            # A cursor that is minutes behind can keep paging old history
+            # indefinitely. Re-anchor on the next normal poll, seed-only:
+            # never count the skipped interval or the seed as forward flow.
+            if rows and stats["lag_seconds"]>60:
+                stats["stale_reseeds"]+=1
+                stats["too_old"]+=len(rows)
+                self.cursor=None
+                self.error="stale_trade_feed_reseed"
+                return []
             self.cursor=cursor;fresh=[]
             for x in rows:
                 if x.id<=self.last_id:stats["duplicates"]+=1;continue
