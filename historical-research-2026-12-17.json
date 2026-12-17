@@ -1,0 +1,182 @@
+{
+  "mode": "historical exploratory OHLC; NOT forward fills or validation",
+  "data_sha256": "7cd57a139ee8f5a112d1699674bcd77ab6694556883ee168effdfd9d1f18ca2e",
+  "fee_per_leg": 0.004,
+  "assumed_friction_per_leg": 0.0015,
+  "hold_hours": 12,
+  "bars_per_market": {
+    "XBTGBP": 720,
+    "ETHGBP": 720,
+    "SOLGBP": 720,
+    "XRPGBP": 720,
+    "ADAGBP": 720,
+    "LINKGBP": 720,
+    "LTCGBP": 720,
+    "DOTGBP": 720
+  },
+  "train": {
+    "start": 1795050000,
+    "end": 1796742000,
+    "results": {
+      "trend-persistence": {
+        "trades": 38,
+        "wins": 12,
+        "mean_net_pct": -1.7178993717484947,
+        "clusters": 15,
+        "cluster_mean_net_pct": -2.0891460475890042,
+        "stress_mean_net_pct": -2.0123053894337875,
+        "matched_random_expected_net_pct": -1.6188088832643692,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 7
+      },
+      "volume-rejection": {
+        "trades": 8,
+        "wins": 2,
+        "mean_net_pct": -2.9150835131819113,
+        "clusters": 6,
+        "cluster_mean_net_pct": -1.9959869193152724,
+        "stress_mean_net_pct": -3.205903341588971,
+        "matched_random_expected_net_pct": -1.6006566317451738,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 4
+      },
+      "compression-breakout": {
+        "trades": 16,
+        "wins": 4,
+        "mean_net_pct": -2.0730444436992763,
+        "clusters": 11,
+        "cluster_mean_net_pct": -1.7059011017962713,
+        "stress_mean_net_pct": -2.366386617147765,
+        "matched_random_expected_net_pct": -1.6334446206630093,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 6
+      },
+      "relative-strength-rotation": {
+        "trades": 27,
+        "wins": 7,
+        "mean_net_pct": -2.5403572384770032,
+        "clusters": 11,
+        "cluster_mean_net_pct": -2.0997602794428785,
+        "stress_mean_net_pct": -2.8322995670092412,
+        "matched_random_expected_net_pct": -1.6062031786992628,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 6
+      },
+      "volume-absorption": {
+        "trades": 5,
+        "wins": 1,
+        "mean_net_pct": -1.4297282726560123,
+        "clusters": 4,
+        "cluster_mean_net_pct": -1.5176733228583261,
+        "stress_mean_net_pct": -1.72499751268957,
+        "matched_random_expected_net_pct": -1.602868995706402,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 4
+      },
+      "failed-breakdown": {
+        "trades": 51,
+        "wins": 16,
+        "mean_net_pct": -1.8367619653270408,
+        "clusters": 20,
+        "cluster_mean_net_pct": -2.0352744253624784,
+        "stress_mean_net_pct": -2.1308119277123025,
+        "matched_random_expected_net_pct": -1.6723786162600678,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 8
+      }
+    },
+    "passive_full_window_net_pct": {
+      "XBTGBP": -24.63498510338735,
+      "ETHGBP": -18.79419135116529,
+      "SOLGBP": -18.680018973501888,
+      "XRPGBP": -17.116265900980988,
+      "ADAGBP": -13.485254304880145,
+      "LINKGBP": -17.171797972672397,
+      "LTCGBP": -19.492565679375716,
+      "DOTGBP": -24.630968789084907
+    }
+  },
+  "holdout": {
+    "start": 1796742000,
+    "end": 1797469200,
+    "results": {
+      "trend-persistence": {
+        "trades": 7,
+        "wins": 1,
+        "mean_net_pct": -1.7725123916981649,
+        "clusters": 4,
+        "cluster_mean_net_pct": -1.2032937707082616,
+        "stress_mean_net_pct": -2.066754814979042,
+        "matched_random_expected_net_pct": -1.0417791851263065,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 5
+      },
+      "volume-rejection": {
+        "trades": 0,
+        "wins": 0,
+        "mean_net_pct": null,
+        "clusters": 0,
+        "cluster_mean_net_pct": null,
+        "stress_mean_net_pct": null,
+        "matched_random_expected_net_pct": null,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 0
+      },
+      "compression-breakout": {
+        "trades": 3,
+        "wins": 0,
+        "mean_net_pct": -1.3904150876939116,
+        "clusters": 2,
+        "cluster_mean_net_pct": -1.5452387298941606,
+        "stress_mean_net_pct": -1.685802091167125,
+        "matched_random_expected_net_pct": -1.4066338428706062,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 2
+      },
+      "relative-strength-rotation": {
+        "trades": 13,
+        "wins": 3,
+        "mean_net_pct": -0.8812939695148984,
+        "clusters": 10,
+        "cluster_mean_net_pct": -0.4595958025516589,
+        "stress_mean_net_pct": -1.1782060555816294,
+        "matched_random_expected_net_pct": -0.49652861650061425,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 5
+      },
+      "volume-absorption": {
+        "trades": 1,
+        "wins": 0,
+        "mean_net_pct": -0.9378326398987946,
+        "clusters": 1,
+        "cluster_mean_net_pct": -0.9378326398987946,
+        "stress_mean_net_pct": -1.2345753632363343,
+        "matched_random_expected_net_pct": -1.5684801218931985,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 1
+      },
+      "failed-breakdown": {
+        "trades": 21,
+        "wins": 9,
+        "mean_net_pct": -0.9053088158375926,
+        "clusters": 9,
+        "cluster_mean_net_pct": -0.7994352873092192,
+        "stress_mean_net_pct": -1.202148964947076,
+        "matched_random_expected_net_pct": -1.3007877128201937,
+        "cash_net_pct": 0.0,
+        "markets_with_trades": 7
+      }
+    },
+    "passive_full_window_net_pct": {
+      "XBTGBP": -5.188187946793965,
+      "ETHGBP": -3.7415358236178364,
+      "SOLGBP": -7.2947073940684,
+      "XRPGBP": -6.3396493061751436,
+      "ADAGBP": -6.335355638649709,
+      "LINKGBP": -4.764283142404047,
+      "LTCGBP": 15.163337165887114,
+      "DOTGBP": -1.2381544417602974
+    }
+  },
+  "research_shortlist_only": []
+}
