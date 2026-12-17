@@ -62,13 +62,13 @@ class Quote:
                 and -2 <= now-self.time <= MAX_AGE)
 
 
-def quotes(payload, now):
+def quotes(payload, now, markets=None):
     if payload.get("result") != "success" or abs(now-timestamp(payload["serverTime"])) > MAX_AGE:
         raise ValueError("stale perpetual ticker response")
     result = {}
     for row in payload["tickers"]:
         m = row["symbol"]
-        if m not in MARKETS or row.get("tag") != "perpetual" or row.get("suspended"):
+        if (markets is not None and m not in markets) or row.get("tag") != "perpetual" or row.get("suspended") is not False or row.get("postOnly") is True:
             continue
         try:
             q = Quote(*(float(row[k]) for k in ("bid", "ask", "bidSize", "askSize", "fundingRate")),
@@ -188,7 +188,12 @@ class Research:
             for row in self.db.execute("SELECT account,data FROM fills"):
                 f=json.loads(row["data"])
                 self.db.execute("UPDATE accounts SET entry_bucket=max(entry_bucket,?) WHERE id=?",(int(f["closed"])//HOUR,row["account"]))
-            for m in MARKETS:
+            if self.mode == "synthetic":
+                self.ensure_accounts(MARKETS)
+
+    def ensure_accounts(self, markets):
+        with self.db:
+            for m in sorted(markets):
                 for name in HYPOTHESES:
                     if m==MARKETS[0] and name=="relative-rotation": continue
                     for leverage in LEVERAGES:
@@ -198,6 +203,8 @@ class Research:
         if not finite(fx) or fx<=0: raise ValueError("missing FX")
         bucket=int(now)//HOUR
         self.scan_count+=1
+        self.eligible_markets = set(specs)
+        self.ensure_accounts(specs)
         for m,q in book.items():
             if not q.valid(now): continue
             mid=(q.bid+q.ask)/2
@@ -272,7 +279,8 @@ class Research:
 
     def report(self,now,book,fx,bars,error=""):
         accounts=[dict(a) for a in self.db.execute("SELECT * FROM accounts ORDER BY id")]
-        active_accounts=[a for a in accounts if a["leverage"] in LEVERAGES]
+        eligible = getattr(self, "eligible_markets", set())
+        active_accounts=[a for a in accounts if a["leverage"] in LEVERAGES and (self.mode=="synthetic" or a["market"] in eligible)]
         positions=[]
         for a in accounts:
             if not a["position"]: continue
@@ -282,7 +290,11 @@ class Research:
             positions.append({**p,"unrealized":values["net"] if values else None,"age_hours":(now-p["opened"])/HOUR})
         fills=[json.loads(a[0]) for a in self.db.execute("SELECT data FROM fills ORDER BY id DESC")]
         result=dict(mode="public_perpetual_forward_paper" if self.mode=="forward" else "synthetic",
-                    updated=now,error=error,markets=list(book),candle_markets=list(bars),
+                    updated=now,error=error,markets=sorted(book),candle_markets=sorted(bars),
+                    eligible_markets=sorted(eligible), eligible_count=len(eligible),
+                    quoted_eligible_count=len(eligible.intersection(book)),
+                    ready_count=sum(m in book and m in bars and bars[m][-1].t+HOUR==int(now)//HOUR*HOUR for m in eligible),
+                    missing_quotes=sorted(eligible.difference(book)),
                     scan_count=self.scan_count,scan_interval_seconds=POLL_SECONDS,
                     hypotheses=HYPOTHESES,accounts=len(active_accounts),distinct_hypotheses=len(HYPOTHESES),
                     retired_accounts=len(accounts)-len(active_accounts),
@@ -298,11 +310,28 @@ class Research:
         return result
 
 
+def discover_specs(payload):
+    """Only linear unit-size USD contracts supported by current P&L model."""
+    if payload.get("result") != "success":
+        raise ValueError("instrument discovery failed")
+    result = {}
+    for i in payload["instruments"]:
+        try:
+            symbol = i["symbol"]
+            precision = int(i["contractValueTradePrecision"])
+            if (symbol.startswith("PF_") and symbol.endswith("USD")
+                    and symbol[3:-3].isalnum() and i.get("tradeable") is True
+                    and not i.get("suspended") and i.get("type")=="flexible_futures"
+                    and i.get("contractSize")==1 and i.get("quote")=="USD"
+                    and 0 <= precision <= 12):
+                result[symbol] = precision
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return result
+
+
 def get_specs():
-    payload=get(BASE+"/derivatives/api/v3/instruments")
-    return {i["symbol"]:int(i["contractValueTradePrecision"]) for i in payload["instruments"]
-            if i["symbol"] in MARKETS and i.get("tradeable") and not i.get("suspended")
-            and i.get("type")=="flexible_futures" and i.get("contractSize")==1 and i.get("quote")=="USD"}
+    return discover_specs(get(BASE+"/derivatives/api/v3/instruments"))
 
 
 def get_rates(market):
@@ -313,13 +342,20 @@ def get_rates(market):
 
 def cycle(engine, bars, specs, refresh, fx_cache=None):
     if refresh:
-        specs.clear(); specs.update(get_specs()); bars.clear()
-        for m in MARKETS:
-            try:
-                p=get(BASE+"/api/charts/v1/trade/"+m+"/1h?from="+str(int(time.time())-80*HOUR))
-                bars[m]=candles(p,time.time())
-            except Exception as exc: print("Perp candle unavailable",m,type(exc).__name__,flush=True)
-            time.sleep(1.1)
+        discovered=get_specs()
+        specs.clear(); specs.update(discovered)
+        for m in list(bars):
+            if m not in specs: del bars[m]
+    # Bounded round-robin context fetches: never block a scan on the entire universe.
+    hour=int(time.time())//HOUR*HOUR
+    pending=sorted(m for m in specs if m not in bars or bars[m][-1].t+HOUR!=hour)
+    if pending:
+        m=pending[getattr(engine,"context_cursor",0)%len(pending)]
+        engine.context_cursor=getattr(engine,"context_cursor",0)+1
+        try:
+            p=get(BASE+"/api/charts/v1/trade/"+m+"/1h?from="+str(int(time.time())-80*HOUR))
+            bars[m]=candles(p,time.time())
+        except Exception as exc: print("Perp candle unavailable",m,type(exc).__name__,flush=True)
     if fx_cache is None: fx_cache={}
     if not fx_cache or time.monotonic()-fx_cache.get("at",-1e10)>=FX_MAX_AGE:
         fxrows=get("https://api.kraken.com/0/public/Ticker?pair=GBPUSD")
@@ -337,7 +373,10 @@ def cycle(engine, bars, specs, refresh, fx_cache=None):
             except Exception as exc: print("Funding history unavailable",m,type(exc).__name__,flush=True)
             time.sleep(1.1)
     payload=get(BASE+"/derivatives/api/v3/tickers")
-    now=time.time(); book=quotes(payload,now)
+    now=time.time()
+    # Retain quotes for existing positions even if discovery no longer permits entry.
+    held={r[0] for r in engine.db.execute("SELECT DISTINCT market FROM accounts WHERE position IS NOT NULL")}
+    book=quotes(payload,now,set(specs)|held)
     return engine.step(now,book,bars,fx,specs,rates)
 
 
@@ -350,7 +389,7 @@ def run(root):
             refresh=current!=hour and time.monotonic()>=next_refresh
             if refresh: next_refresh=time.monotonic()+60
             report=cycle(engine,bars,specs,refresh,fx_cache)
-            if len(bars)==len(MARKETS) and all(h[-1].t+HOUR==current*HOUR for h in bars.values()): hour=current
+            if refresh: hour=current
             print("PERP research",report["active"],"active accounts",len(report["positions"]),"open",report["closed"],"closed",round(report["realized"],2),"GBP",flush=True)
         except Exception as exc:
             engine.report(time.time(),{},0,{},str(exc)[:200])
