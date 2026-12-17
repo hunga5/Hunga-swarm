@@ -21,15 +21,24 @@ existing positions may settle naturally, but no retired account can re-enter.
 **Five implemented hypotheses, not 29 unique strategies and not 1,000.**
 No promoted strategies. The separate £500 main account stays unallocated.
 
-Only completed hourly candles may generate signals. The latest signal bar
-can be evaluated only once and entry must occur within ten minutes of its
-close, at a contemporaneously received fresh perpetual bid/ask. No fill
-is retroactively assigned to historical bars. An already-open position
-normally exits after 12, 24, or 48 hours. Only an emergency adverse price
-move or modeled margin-stress exit can close it sooner, contingent on
-an observable sufficiently deep quote and funding data. If data is
-unavailable, the account remains open and marks may be unknown. If a
-session restarts late in an hour, it waits for a new completed hourly bar.
+Completed hourly candles provide context; current public perpetual bid/ask
+midpoints trigger decisions throughout the hour, nominally every five seconds
+plus request latency. During hourly candle refresh (six sequential requests),
+funding recovery or network failures, scans can be slower. Prior-hour volume
+is context, never fabricated live volume. Failed range breaks use only actually
+observed intrahour quote extrema, reset on gaps/restart. An eligible account
+may retry a cost/depth-blocked signal within the same hour, but at most one
+entry per hour per account; re-entry after closing in that hour is prohibited.
+No historical fills. Entry price is observed ask/bid plus modeled slippage.
+The scheduled position horizons remain 12, 24 and 48 hours; emergency adverse
+price or margin-stress exits remain possible. Missing/stale context and
+execution quotes block entry, and missing funding/depth can defer exits.
+FX snapshots are refreshed at least every 60 seconds during healthy operation;
+a failed poll backs off for 30 seconds. No paid data or provider bypass.
+
+Existing databases receive additive columns for last scan, entry status and
+entry-hour lock. Previous balance/positions/history are retained. Upgrade
+source files in the same folder after stopping the old process.
 
 The active cohort uses 10% of realized account balance as modeled position
 margin, 5x gross notional relative to margin, actual contract

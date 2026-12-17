@@ -30,6 +30,8 @@ STOP = .05
 MAX_ENTRY_COST = .012
 MAX_AGE = 90
 LOOKBACK = 72
+POLL_SECONDS = 5
+FX_MAX_AGE = 60
 
 
 def get(url):
@@ -93,29 +95,43 @@ def candles(payload, now):
     return out
 
 
-def signals(h, btc=None):
-    """Return signed signals, computed solely on already completed candles."""
-    if len(h)!=LOOKBACK or not contiguous(h):
+def signals(h, btc=None, *, mid=None, btc_mid=None, observed_range=None):
+    """Hourly closed context plus real, forward-observed midpoint triggers.
+
+    Completed prior-hour volume is context, not a claim of live volume.
+    No synthetic candle high/low or volume is constructed.
+    """
+    if len(h)!=LOOKBACK or not contiguous(h) or mid is None or not finite(mid) or mid<=0:
         return {}
-    b=h[-1]; prior=h[:-1]; r=b.c/h[-25].c-1; recent=b.c/h[-7].c-1
-    hi=max(x.h for x in prior[-24:]); lo=min(x.l for x in prior[-24:])
-    vols=[x.v for x in prior[-24:]]
-    v=b.v/mean(vols) if mean(vols)>0 else 0
-    ranges=[(x.h-x.l)/x.c for x in prior]
+    b=h[-1]
+    r=mid/h[-24].c-1; recent=mid/h[-6].c-1
+    hi=max(x.h for x in h[-24:]); lo=min(x.l for x in h[-24:])
+    avgvol=mean(x.v for x in h[-25:-1])
+    v=b.v/avgvol if avgvol>0 else 0
+    ranges=[(x.h-x.l)/x.c for x in h]
     result={}
+    # Prior-hour participation plus live continuation or break.
     if r>.025 and recent>.008 and v>=1: result["persistent-trend"]=1
-    if r<-.025 and recent<-.008 and v>=1: result["persistent-trend"]=-1
-    if mean(ranges[-6:])<.75*mean(ranges[-30:-6]) and v>=1.3:
-        if b.c>hi: result["compressed-range-break"]=1
-        elif b.c<lo: result["compressed-range-break"]=-1
-    if b.l<lo and b.c>lo and r<0 and b.c>b.o: result["failed-range-break"]=1
-    elif b.h>hi and b.c<hi and r>0 and b.c<b.o: result["failed-range-break"]=-1
-    if btc and len(btc)==LOOKBACK and btc[-1].t==b.t and contiguous(btc):
-        excess=r-(btc[-1].c/btc[-25].c-1)
+    elif r<-.025 and recent<-.008 and v>=1: result["persistent-trend"]=-1
+    if mean(ranges[-6:])<.75*mean(ranges[-30:-6]):
+        if mid>hi: result["compressed-range-break"]=1
+        elif mid<lo: result["compressed-range-break"]=-1
+    # Only actually observed extrema since the current hour began.
+    if observed_range and observed_range[2]>=2:
+        low,high,_=observed_range
+        if low<lo and mid>lo and r<0: result["failed-range-break"]=1
+        elif high>hi and mid<hi and r>0: result["failed-range-break"]=-1
+    if (btc and len(btc)==LOOKBACK and btc[-1].t==b.t and contiguous(btc)
+            and btc_mid is not None and finite(btc_mid) and btc_mid>0):
+        excess=r-(btc_mid/btc[-24].c-1)
         if excess>.025 and r>.01 and recent>0: result["relative-rotation"]=1
         elif excess<-.025 and r<-.01 and recent<0: result["relative-rotation"]=-1
-    if v>=2 and r<-.035 and b.l<b.o*.98 and b.c>b.l*1.015: result["volume-exhaustion"]=1
-    elif v>=2 and r>.035 and b.h>b.o*1.02 and b.c<b.h*.985: result["volume-exhaustion"]=-1
+    # Closed high-volume rejection followed by live price confirmation.
+    prior_r=b.c/h[-25].c-1
+    if v>=2 and prior_r<-.035 and b.l<b.o*.98 and b.c>b.l*1.015 and mid>b.c:
+        result["volume-exhaustion"]=1
+    elif v>=2 and prior_r>.035 and b.h>b.o*1.02 and b.c<b.h*.985 and mid<b.c:
+        result["volume-exhaustion"]=-1
     return result
 
 
@@ -154,12 +170,24 @@ class Research:
         self.db.row_factory=sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
+        self.observed_ranges={}
+        self.scan_count=0
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,market TEXT,hypothesis TEXT,balance REAL,last_bar INTEGER DEFAULT 0,position TEXT,entries INTEGER DEFAULT 0,leverage INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS fills(id INTEGER PRIMARY KEY,account TEXT,data TEXT);
         CREATE TABLE IF NOT EXISTS funding(market TEXT,hour INTEGER,rate REAL,PRIMARY KEY(market,hour));
         """)
+        # Additive migration: old database and fills remain intact. Old last_bar
+        # is not an entry lock because it was written even on rejected signals.
+        columns={row[1] for row in self.db.execute("PRAGMA table_info(accounts)")}
+        for name,decl in (("entry_bucket","INTEGER DEFAULT -1"),("last_evaluated","REAL DEFAULT 0"),("entry_status","TEXT DEFAULT 'waiting for fresh scan'")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE accounts ADD COLUMN {name} {decl}")
         with self.db:
+            # Existing executions also reserve their entry/close hour on restart.
+            for row in self.db.execute("SELECT account,data FROM fills"):
+                f=json.loads(row["data"])
+                self.db.execute("UPDATE accounts SET entry_bucket=max(entry_bucket,?) WHERE id=?",(int(f["closed"])//HOUR,row["account"]))
             for m in MARKETS:
                 for name in HYPOTHESES:
                     if m==MARKETS[0] and name=="relative-rotation": continue
@@ -168,6 +196,16 @@ class Research:
 
     def step(self, now, book, bars, fx, specs, rates):
         if not finite(fx) or fx<=0: raise ValueError("missing FX")
+        bucket=int(now)//HOUR
+        self.scan_count+=1
+        for m,q in book.items():
+            if not q.valid(now): continue
+            mid=(q.bid+q.ask)/2
+            prev=self.observed_ranges.get(m)
+            if not prev or prev[0]!=bucket or now-prev[4]>MAX_AGE:
+                self.observed_ranges[m]=(bucket,mid,mid,1,now)
+            else:
+                self.observed_ranges[m]=(bucket,min(prev[1],mid),max(prev[2],mid),prev[3]+1,now)
         with self.db:
             for m,series in rates.items():
                 self.db.executemany("INSERT OR REPLACE INTO funding VALUES(?,?,?)",[(m,t,r) for t,r in series.items() if t<=now and finite(r)])
@@ -193,31 +231,43 @@ class Research:
                     fill={**p,**value,"closed":now,"hold_seconds":age,
                           "reason":"modeled margin breach" if margin_breach else "emergency 5% adverse move" if adverse else "scheduled horizon"}
                     self.db.execute("INSERT INTO fills(account,data) VALUES(?,?)",(a["id"],json.dumps(fill,allow_nan=False)))
-                    self.db.execute("UPDATE accounts SET balance=balance+?,position=NULL,last_bar=? WHERE id=?",(value["net"],int(now)//HOUR*HOUR-HOUR,a["id"]))
+                    self.db.execute("UPDATE accounts SET balance=balance+?,position=NULL,last_bar=?,entry_bucket=?,entry_status=? WHERE id=?",(value["net"],bucket*HOUR-HOUR,bucket,"closed; same-hour re-entry paused",a["id"]))
                     continue
                 if a["leverage"] not in LEVERAGES: continue
                 h=bars.get(m)
-                if not h or m not in specs or h[-1].t+HOUR!=int(now)//HOUR*HOUR or h[-1].t<=a["last_bar"]: continue
-                # Process each completed signal bar once; no retrospective fills.
-                self.db.execute("UPDATE accounts SET last_bar=? WHERE id=?",(h[-1].t,a["id"]))
-                # Fresh entry opportunity only in first 10 minutes following bar close.
-                if now-h[-1].t-HOUR>600: continue
-                side=signals(h,bars.get(MARKETS[0]) if m!=MARKETS[0] else None).get(a["hypothesis"])
-                if not side: continue
+                if not h or len(h)!=LOOKBACK or not contiguous(h) or m not in specs or h[-1].t+HOUR!=bucket*HOUR:
+                    self.db.execute("UPDATE accounts SET entry_status=? WHERE id=?",("waiting for fresh hourly context",a["id"]))
+                    continue
+                def status(message):
+                    self.db.execute("UPDATE accounts SET last_bar=?,last_evaluated=?,entry_status=? WHERE id=?",
+                                    (h[-1].t,now,message,a["id"]))
+                if a["entry_bucket"]==bucket:
+                    status("entry already used this hour");continue
+                benchmark=book.get(MARKETS[0])
+                btc_mid=(benchmark.bid+benchmark.ask)/2 if benchmark and benchmark.valid(now) and m!=MARKETS[0] else None
+                observed=self.observed_ranges.get(m)
+                side=signals(h,bars.get(MARKETS[0]) if m!=MARKETS[0] else None,
+                             mid=(q.bid+q.ask)/2,btc_mid=btc_mid,
+                             observed_range=observed[1:4] if observed else None).get(a["hypothesis"])
+                if not side:
+                    status("scanning — no matching signal");continue
                 spread=(q.ask-q.bid)/((q.ask+q.bid)/2)
-                if spread+2*(FEE+SLIP)>MAX_ENTRY_COST: continue
-                # Volatility capacity screen, not an expected-return forecast.
-                if mean((b.h-b.l)/b.c for b in h[-24:])*math.sqrt(HYPOTHESES[a["hypothesis"]]) < .018: continue
+                if spread+2*(FEE+SLIP)>MAX_ENTRY_COST:
+                    status("blocked by cost");continue
+                if mean((b.h-b.l)/b.c for b in h[-24:])*math.sqrt(HYPOTHESES[a["hypothesis"]]) < .018:
+                    status("blocked by volatility capacity");continue
                 price=execution(q,side)
                 precision=specs[m]
                 qty=math.floor(max(0,a["balance"])*POSITION_FRACTION*a["leverage"]*fx/price*10**precision)/10**precision
-                if qty<=0 or qty>(q.ask_size if side==1 else q.bid_size): continue
+                if qty<=0 or qty>(q.ask_size if side==1 else q.bid_size):
+                    status("blocked by size/depth");continue
                 p=dict(account=a["id"],market=m,hypothesis=a["hypothesis"],side=side,
                        direction="LONG" if side==1 else "SHORT",entry=price,quantity=qty,
                        notional_gbp=qty*price/fx,leverage=a["leverage"],margin_gbp=qty*price/fx/a["leverage"],
                        entry_fee=qty*price*FEE/fx,
                        opened=now,signal_bar=h[-1].t,hold_hours=HYPOTHESES[a["hypothesis"]])
-                self.db.execute("UPDATE accounts SET position=?,entries=entries+1 WHERE id=?",(json.dumps(p),a["id"]))
+                status("opened forward paper position")
+                self.db.execute("UPDATE accounts SET position=?,entries=entries+1,entry_bucket=? WHERE id=?",(json.dumps(p),bucket,a["id"]))
         return self.report(now,book,fx,bars)
 
     def report(self,now,book,fx,bars,error=""):
@@ -233,13 +283,14 @@ class Research:
         fills=[json.loads(a[0]) for a in self.db.execute("SELECT data FROM fills ORDER BY id DESC")]
         result=dict(mode="public_perpetual_forward_paper" if self.mode=="forward" else "synthetic",
                     updated=now,error=error,markets=list(book),candle_markets=list(bars),
+                    scan_count=self.scan_count,scan_interval_seconds=POLL_SECONDS,
                     hypotheses=HYPOTHESES,accounts=len(active_accounts),distinct_hypotheses=len(HYPOTHESES),
                     retired_accounts=len(accounts)-len(active_accounts),
                     active=sum(a["entries"]>0 for a in active_accounts),positions=positions,
                     closed=len(fills),wins=sum(f["net"]>0 for f in fills),
                     realized=sum(f["net"] for f in fills),fees=sum(f["fees"] for f in fills),
                     funding=sum(f["funding"] for f in fills),recent_fills=fills[:200],main_balance=START,
-                    account_status=[{k:a[k] for k in ("id","market","hypothesis","balance","entries","last_bar","leverage")} for a in accounts if a["leverage"] in LEVERAGES or a["position"]],
+                    account_status=[{k:a[k] for k in ("id","market","hypothesis","balance","entries","last_bar","leverage","last_evaluated","entry_status")} for a in accounts if a["leverage"] in LEVERAGES or a["position"]],
                     leverage_cohorts=[dict(leverage=l,accounts=sum(a["leverage"]==l for a in accounts),
                     closed=sum(f["leverage"]==l for f in fills),realized=sum(f["net"] for f in fills if f["leverage"]==l)) for l in LEVERAGES])
         path=self.root/f"perp-{self.mode}-report.json"; tmp=path.with_suffix(".tmp")
@@ -260,7 +311,7 @@ def get_rates(market):
     return {int(timestamp(x["timestamp"])):float(x["fundingRate"]) for x in p["rates"]}
 
 
-def cycle(engine, bars, specs, refresh):
+def cycle(engine, bars, specs, refresh, fx_cache=None):
     if refresh:
         specs.clear(); specs.update(get_specs()); bars.clear()
         for m in MARKETS:
@@ -269,10 +320,15 @@ def cycle(engine, bars, specs, refresh):
                 bars[m]=candles(p,time.time())
             except Exception as exc: print("Perp candle unavailable",m,type(exc).__name__,flush=True)
             time.sleep(1.1)
-    fxrows=get("https://api.kraken.com/0/public/Ticker?pair=GBPUSD")
-    if fxrows.get("error"): raise ValueError("FX feed error")
-    fxrow=next(iter(fxrows["result"].values()))
-    fx=(float(fxrow["a"][0])+float(fxrow["b"][0]))/2
+    if fx_cache is None: fx_cache={}
+    if not fx_cache or time.monotonic()-fx_cache.get("at",-1e10)>=FX_MAX_AGE:
+        fxrows=get("https://api.kraken.com/0/public/Ticker?pair=GBPUSD")
+        if fxrows.get("error"): raise ValueError("FX feed error")
+        fxrow=next(iter(fxrows["result"].values()))
+        fx=(float(fxrow["a"][0])+float(fxrow["b"][0]))/2
+        if not finite(fx) or fx<=0: raise ValueError("invalid FX")
+        fx_cache.update(value=fx,at=time.monotonic())
+    fx=fx_cache["value"]
     rates={}
     if refresh:
         active={r[0] for r in engine.db.execute("SELECT DISTINCT market FROM accounts WHERE position IS NOT NULL")}
@@ -286,14 +342,19 @@ def cycle(engine, bars, specs, refresh):
 
 
 def run(root):
-    engine=Research(root);bars={};specs={};hour=-1
+    engine=Research(root);bars={};specs={};hour=-1;fx_cache={};next_refresh=0
+    print("PERP 5x | live quote scan ~5s | 12–48h holds | paper only",flush=True)
     while True:
         try:
             current=int(time.time())//HOUR
-            report=cycle(engine,bars,specs,current!=hour)
-            hour=current if len(bars)==len(MARKETS) else -1
+            refresh=current!=hour and time.monotonic()>=next_refresh
+            if refresh: next_refresh=time.monotonic()+60
+            report=cycle(engine,bars,specs,refresh,fx_cache)
+            if len(bars)==len(MARKETS) and all(h[-1].t+HOUR==current*HOUR for h in bars.values()): hour=current
             print("PERP research",report["active"],"active accounts",len(report["positions"]),"open",report["closed"],"closed",round(report["realized"],2),"GBP",flush=True)
         except Exception as exc:
             engine.report(time.time(),{},0,{},str(exc)[:200])
-            print("Perp feed error",type(exc).__name__,flush=True)
-        time.sleep(30)
+            print("Perp feed error",type(exc).__name__,str(exc)[:200],flush=True)
+            time.sleep(30)
+            continue
+        time.sleep(POLL_SECONDS)

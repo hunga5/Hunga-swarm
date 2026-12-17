@@ -77,14 +77,60 @@ class Perps(unittest.TestCase):
             self.assertEqual(r["positions"][0]["leverage"],5)
             self.assertEqual(engine.db.execute("SELECT SUM(entries) FROM accounts WHERE leverage=1").fetchone()[0],1)
             engine.db.close()
-    def test_stale_or_late_entry_skipped(self):
+    def test_intra_hour_signal_can_enter_late_not_before_trigger(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine=Research(d,"synthetic")
+            t=LOOKBACK*HOUR+1800;m=MARKETS[0]
+            h=[Bar(i*HOUR,100,102,98,100,100) for i in range(LOOKBACK)]
+            r=engine.step(t,{m:Quote(100,100,100,100,0,t)},{m:h},1,{m:3},{})
+            self.assertEqual(r["active"],0)
+            self.assertEqual(r["scan_count"],1)
+            # Fresh movement later in same hour triggers an actual new decision.
+            t+=5
+            r=engine.step(t,{m:Quote(104,104,100,100,0,t)},{m:h},1,{m:3},{})
+            self.assertEqual(r["active"],1)
+            self.assertEqual(r["positions"][0]["opened"],t)
+            self.assertEqual(r["positions"][0]["direction"],"LONG")
+            self.assertEqual(r["positions"][0]["hold_hours"],12)
+            self.assertEqual(r["scan_count"],2)
+            engine.db.close()
+    def test_cost_block_can_retry_in_same_hour_without_churn(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine=Research(d,"synthetic")
+            t=LOOKBACK*HOUR+1200;m=MARKETS[0]
+            h=[Bar(i*HOUR,100,102,98,100,100) for i in range(LOOKBACK)]
+            q=Quote(103,105,100,100,0,t)
+            r=engine.step(t,{m:q},{m:h},1,{m:3},{})
+            self.assertEqual(r["active"],0)
+            self.assertTrue(any(a["entry_status"]=="blocked by cost" for a in r["account_status"]))
+            t+=5
+            r=engine.step(t,{m:Quote(104,104,100,100,0,t)},{m:h},1,{m:3},{})
+            self.assertEqual(r["active"],1)
+            t+=5
+            r=engine.step(t,{m:Quote(104,104,100,100,0,t)},{m:h},1,{m:3},{})
+            self.assertEqual(len(r["positions"]),1)
+            self.assertEqual(sum(a["entries"] for a in r["account_status"]),1)
+            engine.db.close()
+    def test_stale_quote_and_missing_context_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:
             engine=Research(d,"synthetic")
             t=LOOKBACK*HOUR+700;m=MARKETS[0]
             h=[Bar(i*HOUR,100,105,95,100,100) for i in range(LOOKBACK)]
-            with patch("perp_engine.signals",return_value={"persistent-trend":1}):
-                r=engine.step(t,{m:Quote(100,100,100,100,0,t)},{m:h},1,{m:3},{})
+            r=engine.step(t,{m:Quote(110,110,100,100,0,t-100)},{m:h},1,{m:3},{})
             self.assertEqual(r["active"],0)
+            r=engine.step(t,{m:Quote(110,110,100,100,0,t)},{m:h[:-1]},1,{m:3},{})
+            self.assertEqual(r["active"],0)
+            engine.db.close()
+    def test_existing_database_is_migrated_without_balance_reset(self):
+        with tempfile.TemporaryDirectory() as d:
+            db=sqlite3.connect(Path(d)/"perp-synthetic.sqlite")
+            db.execute("CREATE TABLE accounts(id TEXT PRIMARY KEY,market TEXT,hypothesis TEXT,balance REAL,last_bar INTEGER DEFAULT 0,position TEXT,entries INTEGER DEFAULT 0,leverage INTEGER NOT NULL)")
+            db.execute("INSERT INTO accounts(id,market,hypothesis,balance,leverage) VALUES(?,?,?,?,?)",(MARKETS[0]+":persistent-trend:5x",MARKETS[0],"persistent-trend",487.5,5))
+            db.commit();db.close()
+            engine=Research(d,"synthetic")
+            a=engine.db.execute("SELECT * FROM accounts WHERE id=?",(MARKETS[0]+":persistent-trend:5x",)).fetchone()
+            self.assertEqual(a["balance"],487.5)
+            self.assertEqual(a["entry_bucket"],-1)
             engine.db.close()
     def test_dashboard_root_query_and_report(self):
         import dashboard
