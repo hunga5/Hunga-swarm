@@ -24,7 +24,7 @@ FEE = .004  # deliberately retain conservative previous assumption, not exchange
 SLIP = .001
 START = 500.
 POSITION_FRACTION = .10
-LEVERAGES = (1, 5)  # matched research cohorts, not distinct hypotheses
+LEVERAGES = (5,)  # active paper cohort; older 1x positions settle without new entries
 MAINTENANCE = .05  # conservative modeled threshold, not venue liquidation rules
 STOP = .05
 MAX_ENTRY_COST = .012
@@ -195,6 +195,7 @@ class Research:
                     self.db.execute("INSERT INTO fills(account,data) VALUES(?,?)",(a["id"],json.dumps(fill,allow_nan=False)))
                     self.db.execute("UPDATE accounts SET balance=balance+?,position=NULL,last_bar=? WHERE id=?",(value["net"],int(now)//HOUR*HOUR-HOUR,a["id"]))
                     continue
+                if a["leverage"] not in LEVERAGES: continue
                 h=bars.get(m)
                 if not h or m not in specs or h[-1].t+HOUR!=int(now)//HOUR*HOUR or h[-1].t<=a["last_bar"]: continue
                 # Process each completed signal bar once; no retrospective fills.
@@ -221,6 +222,7 @@ class Research:
 
     def report(self,now,book,fx,bars,error=""):
         accounts=[dict(a) for a in self.db.execute("SELECT * FROM accounts ORDER BY id")]
+        active_accounts=[a for a in accounts if a["leverage"] in LEVERAGES]
         positions=[]
         for a in accounts:
             if not a["position"]: continue
@@ -231,12 +233,13 @@ class Research:
         fills=[json.loads(a[0]) for a in self.db.execute("SELECT data FROM fills ORDER BY id DESC")]
         result=dict(mode="public_perpetual_forward_paper" if self.mode=="forward" else "synthetic",
                     updated=now,error=error,markets=list(book),candle_markets=list(bars),
-                    hypotheses=HYPOTHESES,accounts=len(accounts),distinct_hypotheses=len(HYPOTHESES),
-                    active=sum(a["entries"]>0 for a in accounts),positions=positions,
+                    hypotheses=HYPOTHESES,accounts=len(active_accounts),distinct_hypotheses=len(HYPOTHESES),
+                    retired_accounts=len(accounts)-len(active_accounts),
+                    active=sum(a["entries"]>0 for a in active_accounts),positions=positions,
                     closed=len(fills),wins=sum(f["net"]>0 for f in fills),
                     realized=sum(f["net"] for f in fills),fees=sum(f["fees"] for f in fills),
                     funding=sum(f["funding"] for f in fills),recent_fills=fills[:200],main_balance=START,
-                    account_status=[{k:a[k] for k in ("id","market","hypothesis","balance","entries","last_bar","leverage")} for a in accounts],
+                    account_status=[{k:a[k] for k in ("id","market","hypothesis","balance","entries","last_bar","leverage")} for a in accounts if a["leverage"] in LEVERAGES or a["position"]],
                     leverage_cohorts=[dict(leverage=l,accounts=sum(a["leverage"]==l for a in accounts),
                     closed=sum(f["leverage"]==l for f in fills),realized=sum(f["net"] for f in fills if f["leverage"]==l)) for l in LEVERAGES])
         path=self.root/f"perp-{self.mode}-report.json"; tmp=path.with_suffix(".tmp")

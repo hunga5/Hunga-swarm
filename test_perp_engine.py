@@ -30,27 +30,52 @@ class Perps(unittest.TestCase):
             engine=Research(folder,"synthetic")
             with patch("perp_engine.signals",return_value={"persistent-trend":1,"volume-exhaustion":-1}):
                 r=engine.step(t,{m:q},{m:h},1,{m:3},{})
-            self.assertEqual(r["accounts"],58)
+            self.assertEqual(r["accounts"],29)
             self.assertEqual(r["distinct_hypotheses"],5)
-            self.assertEqual(len(r["positions"]),4)
+            self.assertEqual(len(r["positions"]),2)
             self.assertEqual({p["direction"] for p in r["positions"]},{"LONG","SHORT"})
-            self.assertEqual({p["leverage"] for p in r["positions"]},{1,5})
-            long={p["leverage"]:p for p in r["positions"] if p["side"]==1}
-            self.assertAlmostEqual(long[5]["notional_gbp"]/long[1]["notional_gbp"],5,places=2)
+            self.assertEqual({p["leverage"] for p in r["positions"]},{5})
+            self.assertTrue(all(abs(p["notional_gbp"]/p["margin_gbp"]-5)<1e-9 for p in r["positions"]))
             engine.db.close()
             engine=Research(folder,"synthetic")
             v=t+60
             r=engine.step(v,{m:Quote(99.99,100.01,100,100,0,v)},{m:h},1,{m:3},{})
             self.assertEqual(r["closed"],0)
-            self.assertEqual(len(r["positions"]),4)
+            self.assertEqual(len(r["positions"]),2)
             v=t+12*HOUR
             rates={i*HOUR:0 for i in range(LOOKBACK,LOOKBACK+13)}
             r=engine.step(v,{m:Quote(101.99,102.01,100,100,0,v)},{},1,{m:3},{m:rates})
-            self.assertEqual(r["closed"],2)
+            self.assertEqual(r["closed"],1)
             self.assertTrue(all(p["hold_seconds"]>=12*HOUR for p in r["recent_fills"]))
-            self.assertEqual(len(r["positions"]),2)
+            self.assertEqual(len(r["positions"]),1)
             self.assertTrue((Path(folder)/"perp-synthetic-report.json").exists())
             self.assertFalse((Path(folder)/"perp-forward-report.json").exists())
+            engine.db.close()
+    def test_retired_one_x_positions_settle_but_no_new_entries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            t=LOOKBACK*HOUR+90;m=MARKETS[1]
+            h=[Bar(i*HOUR,100,102,98,100,100) for i in range(LOOKBACK)]
+            with patch("perp_engine.LEVERAGES",(1,5)):
+                engine=Research(folder,"synthetic")
+                with patch("perp_engine.signals",return_value={"persistent-trend":1}):
+                    old=engine.step(t,{m:Quote(99.99,100.01,100,100,0,t)},{m:h},1,{m:3},{})
+                self.assertEqual(len(old["positions"]),2)
+                engine.db.close()
+            engine=Research(folder,"synthetic")
+            v=t+12*HOUR
+            rates={i*HOUR:0 for i in range(LOOKBACK,LOOKBACK+13)}
+            r=engine.step(v,{m:Quote(101.99,102.01,100,100,0,v)},{},1,{m:3},{m:rates})
+            self.assertEqual(r["retired_accounts"],29)
+            self.assertEqual(r["accounts"],29)
+            self.assertEqual(r["closed"],2)
+            self.assertEqual({p["leverage"] for p in r["recent_fills"]},{1,5})
+            v+=HOUR
+            new_bars=[Bar(i*HOUR,100,102,98,100,100) for i in range(13,LOOKBACK+13)]
+            with patch("perp_engine.signals",return_value={"persistent-trend":1}):
+                r=engine.step(v,{m:Quote(99.99,100.01,100,100,0,v)},{m:new_bars},1,{m:3},{})
+            self.assertEqual(len(r["positions"]),1)
+            self.assertEqual(r["positions"][0]["leverage"],5)
+            self.assertEqual(engine.db.execute("SELECT SUM(entries) FROM accounts WHERE leverage=1").fetchone()[0],1)
             engine.db.close()
     def test_stale_or_late_entry_skipped(self):
         with tempfile.TemporaryDirectory() as d:

@@ -15,9 +15,10 @@ a fresh pilot; keep it if you want to resume its balances and open trades.
 Six actual Kraken public USD perpetuals: BTC, ETH, SOL, XRP, ADA, DOGE.
 Five rule families (momentum persistence, range compression release, failed
 range break, relative rotation, volume exhaustion). BTC cannot be relative
-to itself. 29 market/hypothesis combinations, each in two matched leverage
-cohorts (1x and 5x): 58 separate £500 simulated research accounts.
-**Five implemented hypotheses, not 58 unique strategies and not 1,000.**
+to itself. 29 market/hypothesis combinations at 5x: 29 active separate £500 simulated
+research accounts. Earlier 1x accounts are retired without erasing history;
+existing positions may settle naturally, but no retired account can re-enter.
+**Five implemented hypotheses, not 29 unique strategies and not 1,000.**
 No promoted strategies. The separate £500 main account stays unallocated.
 
 Only completed hourly candles may generate signals. The latest signal bar
@@ -30,8 +31,8 @@ an observable sufficiently deep quote and funding data. If data is
 unavailable, the account remains open and marks may be unknown. If a
 session restarts late in an hour, it waits for a new completed hourly bar.
 
-The comparison uses 10% of realized account balance as modeled position
-margin, 1x or 5x gross notional relative to margin, actual contract
+The active cohort uses 10% of realized account balance as modeled position
+margin, 5x gross notional relative to margin, actual contract
 quantity precision and displayed bid/ask depth, slippage assumption
 0.1% per leg, deliberately conservative 0.4% fee per leg inherited from
 earlier SWARM research (not a claim about current exchange fees).
