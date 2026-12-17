@@ -1,3 +1,9 @@
+# HUNGA SWARM · Adaptive perpetual research preview
+
+[Current installation, checks and limits](OVERHAUL.md). Paper only. The older build notes below describe previous versions and are retained for historical reference.
+
+---
+
 # Evolution V5 — long-horizon perpetual research pilot
 
 The default dashboard.py launcher now runs a separate paper-only perpetual

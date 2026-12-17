@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 from perp_engine import *
+MARKETS = ("PF_XBTUSD","PF_ETHUSD")  # test fixtures only
 
 class Perps(unittest.TestCase):
     def test_same_flat_market_loses_fees_on_both_sides(self):
@@ -30,12 +31,12 @@ class Perps(unittest.TestCase):
             engine=Research(folder,"synthetic")
             with patch("perp_engine.signals",return_value={"persistent-trend":1,"volume-exhaustion":-1}):
                 r=engine.step(t,{m:q},{m:h},1,{m:3},{})
-            self.assertEqual(r["accounts"],29)
-            self.assertEqual(r["distinct_hypotheses"],5)
+            self.assertEqual(r["accounts"],7)
+            self.assertEqual(r["distinct_hypotheses"],7)
             self.assertEqual(len(r["positions"]),2)
             self.assertEqual({p["direction"] for p in r["positions"]},{"LONG","SHORT"})
-            self.assertEqual({p["leverage"] for p in r["positions"]},{5})
-            self.assertTrue(all(abs(p["notional_gbp"]/p["margin_gbp"]-5)<1e-9 for p in r["positions"]))
+            self.assertEqual({p["leverage"] for p in r["positions"]},{2})
+            self.assertTrue(all(abs(p["notional_gbp"]/p["margin_gbp"]-p["leverage"])<1e-9 for p in r["positions"]))
             engine.db.close()
             engine=Research(folder,"synthetic")
             v=t+60
@@ -55,18 +56,22 @@ class Perps(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             t=LOOKBACK*HOUR+90;m=MARKETS[1]
             h=[Bar(i*HOUR,100,102,98,100,100) for i in range(LOOKBACK)]
-            with patch("perp_engine.LEVERAGES",(1,5)):
-                engine=Research(folder,"synthetic")
-                with patch("perp_engine.signals",return_value={"persistent-trend":1}):
-                    old=engine.step(t,{m:Quote(99.99,100.01,100,100,0,t)},{m:h},1,{m:3},{})
-                self.assertEqual(len(old["positions"]),2)
-                engine.db.close()
+            engine=Research(folder,"synthetic")
+            with engine.db:
+                for lev in (1,5):
+                    key=f"{m}:persistent-trend:{lev}x"
+                    legacy=dict(account=key,market=m,hypothesis="persistent-trend",side=1,
+                                entry=100,quantity=1,opened=t,entry_fee=.4,margin_gbp=100/lev,
+                                notional_gbp=100,leverage=lev,hold_hours=12)
+                    engine.db.execute("INSERT INTO accounts(id,market,hypothesis,balance,position,entries,leverage) VALUES(?,?,?,?,?,1,?)",
+                                      (key,m,"persistent-trend",500,json.dumps(legacy),lev))
+            engine.db.close()
             engine=Research(folder,"synthetic")
             v=t+12*HOUR
             rates={i*HOUR:0 for i in range(LOOKBACK,LOOKBACK+13)}
             r=engine.step(v,{m:Quote(101.99,102.01,100,100,0,v)},{},1,{m:3},{m:rates})
-            self.assertEqual(r["retired_accounts"],29)
-            self.assertEqual(r["accounts"],29)
+            self.assertEqual(r["retired_accounts"],2)
+            self.assertEqual(r["accounts"],7)
             self.assertEqual(r["closed"],2)
             self.assertEqual({p["leverage"] for p in r["recent_fills"]},{1,5})
             v+=HOUR
@@ -74,7 +79,7 @@ class Perps(unittest.TestCase):
             with patch("perp_engine.signals",return_value={"persistent-trend":1}):
                 r=engine.step(v,{m:Quote(99.99,100.01,100,100,0,v)},{m:new_bars},1,{m:3},{})
             self.assertEqual(len(r["positions"]),1)
-            self.assertEqual(r["positions"][0]["leverage"],5)
+            self.assertEqual(r["positions"][0]["leverage"],2)
             self.assertEqual(engine.db.execute("SELECT SUM(entries) FROM accounts WHERE leverage=1").fetchone()[0],1)
             engine.db.close()
     def test_intra_hour_signal_can_enter_late_not_before_trigger(self):
@@ -118,6 +123,9 @@ class Perps(unittest.TestCase):
             h=[Bar(i*HOUR,100,105,95,100,100) for i in range(LOOKBACK)]
             r=engine.step(t,{m:Quote(110,110,100,100,0,t-100)},{m:h},1,{m:3},{})
             self.assertEqual(r["active"],0)
+            with self.assertRaisesRegex(ValueError,"duplicate"):
+                engine.step(t,{m:Quote(110,110,100,100,0,t)},{m:h},1,{m:3},{})
+            t+=5
             r=engine.step(t,{m:Quote(110,110,100,100,0,t)},{m:h[:-1]},1,{m:3},{})
             self.assertEqual(r["active"],0)
             engine.db.close()

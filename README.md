@@ -1,3 +1,9 @@
+# HUNGA SWARM · Adaptive perpetual research preview
+
+[Current installation, checks and limits](OVERHAUL.md). Paper only. The older build notes below describe previous versions and are retained for historical reference.
+
+---
+
 # SWARM Evolution V5 development build
 
 **Dev4 is a development build, not a release candidate. It expands compatible funded paper execution beyond the original six markets. No evidence of profitability.** Keep this branch in its own extracted folder. Dev4 creates a new `hypotheses-v5-wide.sqlite` and does not overwrite Dev3's `hypotheses-v5.sqlite` and does not migrate or alter V4's `hypotheses.sqlite`. Do not copy V4 or Dev3 data into the wide ledger. The V5 local dashboard defaults to http://localhost:8766 (V4 uses 8765) and binds only to 127.0.0.1.

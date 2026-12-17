@@ -46,6 +46,10 @@ if __name__=='__main__':
     from threading import Thread
     from perp_engine import run
     # No legacy spot workers or market-survey micro-scalpers are started.
-    Thread(target=run,args=(ROOT,),daemon=True).start()
-    host='127.0.0.1'
-    ThreadingHTTPServer((host,int(os.environ.get('PORT','8766'))),PerpHandler).serve_forever()
+    # Bind before starting the worker so a duplicate launch cannot write first.
+    with ThreadingHTTPServer(('127.0.0.1',int(os.environ.get('PORT','8766'))),PerpHandler) as server:
+        Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            run(ROOT)
+        finally:
+            server.shutdown()

@@ -1,17 +1,264 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HUNGA SWARM · Perpetuals</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HUNGA SWARM · Perpetuals</title>
 <style>
-:root{color-scheme:dark;--bg:#0b0f14;--panel:#131920;--line:#24323d;--muted:#91a1b2;--up:#41d6a3;--down:#ff7785}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e6edf4;font:14px system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1440px;margin:auto;padding:28px}header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:18px}h1{font-size:21px;margin:0;letter-spacing:.04em}h2{font-size:16px;margin:28px 0 12px}.muted{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-top:20px}.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:15px}.metric{font-size:22px;font-weight:650;margin-top:7px}.long,.positive{color:var(--up)}.short,.negative{color:var(--down)}.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px;text-align:right;border-bottom:1px solid var(--line)}th{font-size:12px;color:var(--muted);background:var(--panel)}th:first-child,td:first-child{text-align:left}td{font-size:13px}.state{background:#172329;border:1px solid #29443f;padding:10px 12px;border-radius:7px}.empty{text-align:left;color:var(--muted)}.notice{color:var(--muted);line-height:1.55;margin:12px 0}footer{margin-top:24px;color:var(--muted);font-size:12px}@media(max-width:600px){main{padding:14px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{font-size:18px}}
-</style></head><body><main><header><div><h1>HUNGA SWARM <span class="muted">/ Perpetuals</span></h1><div class="muted">5× · live quote scans ~5s · 12–48h research · paper only</div></div><div id="status" class="state">Connecting to market data…</div></header>
-<div id="metrics" class="grid"></div>
-<h2>Open positions</h2><div class="scroll"><table><thead><tr><th>Market</th><th>Strategy</th><th>Side</th><th>Leverage</th><th>Margin</th><th>Notional</th><th>Quantity</th><th>Entry USD</th><th>Held</th><th>Target horizon</th><th>Net P&amp;L</th></tr></thead><tbody id="positions"></tbody></table></div>
-<h2>Closed trades</h2><div class="scroll"><table><thead><tr><th>Market</th><th>Strategy</th><th>Side</th><th>Leverage</th><th>Notional</th><th>Entry USD</th><th>Exit USD</th><th>Hours held</th><th>Fees</th><th>Funding est.</th><th>Net P&amp;L</th><th>Exit</th></tr></thead><tbody id="fills"></tbody></table></div>
-<h2>Active leverage cohort</h2><div class="scroll"><table><thead><tr><th>Cohort</th><th>Accounts</th><th>Closed</th><th>Net P&amp;L</th></tr></thead><tbody id="cohorts"></tbody></table></div>
-<h2>Strategy accounts</h2><div class="scroll"><table><thead><tr><th>Market</th><th>Hypothesis</th><th>Leverage</th><th>Realized balance</th><th>Entries</th><th>Last scan (UTC)</th><th>Entry status</th></tr></thead><tbody id="accounts"></tbody></table></div>
-<footer>Independent £500 experimental accounts. No funded qualification or real orders. Funding and margin stress are modeled, not exchange settlements. Emergency risk exits can occur before the scheduled holding horizon. Price and depth are observed snapshots; no guarantee of execution. Legacy spot research is not running. Retired 1× accounts cannot enter again; any prior positions and closed trades remain visible until settled. Aggregate closed P&amp;L includes historical cohorts.</footer>
-</main><script>
-const $=id=>document.getElementById(id), money=v=>v==null?'—':(v<0?'−':'')+'£'+Math.abs(v).toFixed(2), num=v=>v==null?'—':Number(v).toLocaleString('en-GB',{maximumFractionDigits:8}), cls=v=>v>0?'positive':v<0?'negative':'', market=m=>m.replace('PF_','').replace('USD','/USD'), time=t=>t?new Date(t*1000).toISOString().slice(0,16).replace('T',' '):'—';
-function row(parent,values){let tr=document.createElement('tr');for(const v of values){let td=document.createElement('td');if(Array.isArray(v)){td.textContent=v[0];td.className=v[1]}else td.textContent=v;tr.append(td)}parent.append(tr)}
-function table(id,rows,n){let el=$(id);el.replaceChildren();for(let r of rows)row(el,r);if(!rows.length){let tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=n;td.className='empty';td.textContent='No observations yet';tr.append(td);el.append(tr)}}
-function cards(r){let el=$('metrics');el.replaceChildren();for(let [name,val,c] of [['Realized net',money(r.realized),cls(r.realized)],['Open positions',r.positions.length],['Closed trades',r.closed],['Wins',r.wins],['Closed fees',money(r.fees)],['Estimated funding',money(r.funding),cls(r.funding)],['Forward-active accounts',r.active+' / '+r.accounts],['Live quote cycles',r.scan_count??0],['Distinct hypotheses',r.distinct_hypotheses],['Markets / fresh bars',r.markets.length+' / '+r.candle_markets.length],['Main portfolio (unallocated)',money(r.main_balance)]]){let box=document.createElement('div');box.className='card';let label=document.createElement('div');label.className='muted';label.textContent=name;let value=document.createElement('div');value.className='metric '+(c||'');value.textContent=val;box.append(label,value);el.append(box)}}
-async function update(){try{const response=await fetch('/api/report',{cache:'no-store'}),r=await response.json();if(!r||r.mode!=='public_perpetual_forward_paper')throw Error('Awaiting first public data cycle');cards(r);let age=Date.now()/1000-r.updated;$('status').textContent=r.error?'Feed: '+r.error:age>120?'Stale · '+Math.round(age)+'s':'Updated '+time(r.updated)+' UTC';table('positions',r.positions.map(p=>[market(p.market),p.hypothesis,[p.direction,p.direction.toLowerCase()],p.leverage+'×',money(p.margin_gbp),money(p.notional_gbp),num(p.quantity),num(p.entry),p.age_hours.toFixed(2)+'h',p.hold_hours+'h',[money(p.unrealized),cls(p.unrealized)]]),11);table('fills',r.recent_fills.map(p=>[market(p.market),p.hypothesis,[p.direction,p.direction.toLowerCase()],p.leverage+'×',money(p.notional_gbp),num(p.entry),num(p.exit),(p.hold_seconds/3600).toFixed(2),money(p.fees),[money(p.funding),cls(p.funding)],[money(p.net),cls(p.net)],p.reason]),12);table('cohorts',r.leverage_cohorts.map(c=>[c.leverage+'×',c.accounts,c.closed,[money(c.realized),cls(c.realized)]]),4);table('accounts',r.account_status.map(a=>[market(a.market),a.hypothesis,a.leverage+'×',money(a.balance),a.entries,time(a.last_evaluated),a.entry_status]),7)}catch(e){$('status').textContent=e.message}}update();setInterval(update,5000);
-</script></body></html>
+:root{color-scheme:dark;--panel:#111a24;--bg:#0a1017;--ink:#edf3fa;--edge:#253240;--muted:#a4b6c9;--mint:#69e4c0;--rose:#ff909b;--sky:#91caff}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1480px;padding:24px clamp(14px,3vw,44px);margin:auto}
+header,.bar,nav,.tag{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+h1{font-size:18px;letter-spacing:.08em;margin:0}
+.logo{display:inline-block;background:linear-gradient(120deg,var(--mint) 24%,transparent 24% 38%,var(--mint) 38% 62%,transparent 62% 76%,var(--mint) 76%);width:24px;height:18px;vertical-align:-1px;margin-right:10px}
+h2{font-size:18px;margin:0}
+.bar,h2:not(.bar h2){margin:25px 0 10px}
+p,footer,small,dt,th,#status{color:var(--muted)}
+p{margin:9px 0 15px}
+footer{border-top:1px solid var(--edge);margin-top:28px;padding:16px 0;font-size:12px}
+nav{gap:24px;border-bottom:1px solid var(--edge);margin:16px 0 22px}
+a{color:var(--muted);padding:12px 0;text-decoration:none;border-bottom:2px solid transparent;font-weight:600}
+a:hover,a[aria-current]{color:var(--mint);border-color:currentColor}
+button,input,select{font:inherit;border-radius:7px;border:1px solid var(--edge);background:var(--panel);color:var(--ink);padding:9px 12px;max-width:100%}
+button{color:var(--sky);cursor:pointer;padding:6px 10px}
+button:hover{border-color:var(--sky)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(154px,1fr));gap:10px;margin:14px 0}
+.card,.wrap,dialog{background:var(--panel);border:1px solid var(--edge);border-radius:10px}
+.card{padding:14px 16px}
+.card span{display:block;font-size:12px;color:var(--muted)}
+.card strong{font-size:clamp(17px,1.6vw,24px);font-weight:600;display:block;margin-top:5px;overflow-wrap:anywhere}
+.card.main{background:#102b29;border-color:#215049}
+.up{color:var(--mint)}.down,#status.down{color:var(--rose)}
+.wrap{overflow:auto;max-height:60vh}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;white-space:nowrap;text-align:right}
+th,td{padding:11px 14px;border-bottom:1px solid var(--edge)}
+th{position:sticky;top:0;background:#182431;z-index:1;font-size:12px;font-weight:500}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0}
+td:first-child{background:var(--panel)}th:first-child{z-index:2}
+tr:hover td{background:#172432}
+td:last-child{text-align:left}
+.wrap p{padding:10px 16px;margin:0}
+dialog{color:inherit;width:min(94vw,670px);max-height:85vh;padding:20px}
+dialog::backdrop{background:#020610bf}
+dialog .bar{margin-top:0}
+dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);margin:0}
+dt,dd{padding:8px 0;margin:0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}
+#status,#bulletin{overflow-wrap:anywhere;max-width:100%}
+@media(max-width:640px){main{padding-top:16px}nav{gap:14px;font-size:13px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:11px}.tag{gap:8px}th,td{padding:10px}td:first-child{white-space:normal;overflow-wrap:anywhere;max-width:135px}h1{font-size:16px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="tag"><h1><span class="logo"></span>HUNGA SWARM</h1><small>Perpetuals · Paper only</small></div>
+<div id="status" role="status">Waiting for the engine…</div>
+</header>
+<nav aria-label="Dashboard">
+<a href="#portfolio">P&amp;L</a><a href="#markets">Markets</a><a href="#research">Research</a><a href="#feeds">Feeds</a>
+</nav>
+<section id="portfolio">
+<h2>Portfolio</h2>
+<div class="grid" id="summary"></div>
+<p>The main USD balance stays unallocated. All other figures below track separate GBP research accounts, including earlier trades. Prices are in USD.</p>
+<div id="exposure" class="grid"></div>
+<h2>Open positions</h2>
+<p>Choose a market to inspect the original thesis. A dash means a value is unavailable.</p>
+<div class="wrap" id="open"></div>
+<h2>Closed trades</h2><p id="recent"></p>
+<div class="wrap" id="closed"></div>
+</section>
+<section id="markets" hidden>
+<h2>Kraken perpetuals</h2>
+<div id="counts" class="grid"></div>
+<p>Eligibility covers market checks. Each account still needs a signal and sufficient liquidity for its size. Trading counts unique markets with open positions.</p>
+<div class="bar"><h2>Opportunity ranking</h2>
+<div class="tag"><input id="symbol" type="search" aria-label="Search contracts" placeholder="Find contract">
+<select id="filter" aria-label="Market status"><option>All</option><option>Eligible</option><option>Excluded</option><option>Trading</option></select></div></div>
+<div id="rank" class="wrap"></div>
+</section>
+<section id="research" hidden>
+<h2>Evidence by strategy</h2>
+<div id="activity" class="grid"></div>
+<p>Related trades count as one opportunity. Confidence measures evidence coverage, not the probability of winning. Allocation affects research only. No automatic promotion.</p>
+<p id="scope"></p><div class="wrap" id="scores"></div>
+<div class="bar"><h2>Research accounts</h2><input type="search" id="agent" aria-label="Search accounts" placeholder="Market, agent or status"></div>
+<div class="wrap" id="agents"></div>
+</section>
+<section id="feeds" hidden>
+<h2>System health</h2>
+<dl id="health"></dl>
+<h2>Kraken status · public incidents</h2>
+<dl id="publicHealth"></dl>
+<div class="wrap" id="incidents"></div>
+<h2>News · J7 Tracker</h2>
+<dl id="bulletin"></dl>
+<h2>Feed issues</h2><div class="wrap" id="issues"></div>
+</section>
+<footer>Read-only paper research · Times in UTC · Estimated funding and modeled execution. A fresh report does not guarantee every market has a fresh quote.</footer>
+<dialog id="detail" aria-labelledby="title"><div class="bar"><h2 id="title"></h2><form method="dialog"><button>Close</button></form></div><div id="body"></div></dialog>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), pages=['portfolio','markets','research','feeds'];
+let report=null, page;
+function el(tag,text,style=''){
+  const node=document.createElement(tag);node.textContent=text??'—';node.className=style;return node;
+}
+const gbp=v=>v==null?'—':(v<0?'−':'')+'£'+Math.abs(v).toFixed(2);
+const num=v=>v==null?'—':Number(v).toLocaleString('en-GB',{maximumFractionDigits:10});
+const dec=v=>v==null?'—':Number(v).toFixed(2);
+const pct=v=>v==null?'—':dec(v*100)+'%';
+const time=t=>!t?'—':new Date(typeof t==='number'?t*1000:t).toISOString().slice(0,19).replace('T',' ');
+const duration=s=>s==null?'—':s<60?Math.floor(s)+'s':s<3600?Math.floor(s/60)+'m':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';
+const color=n=>n>0?'up':n<0?'down':'';
+const amount=v=>el('span',gbp(v),color(v));
+const market=m=>m.replace(/^PF_/,'').replace(/USD$/,'/USD');
+const verdict=v=>v==null?'Unscored':v?'Yes':'No';
+function cards(id,items){
+  $(id).replaceChildren(...items.map(([label,value,c])=>{
+    const card=el('div','','card'+(c==='main'?' main':''));
+    card.append(el('span',label),el('strong',value,c));return card;
+  }));
+}
+function table(id,headers,rows,empty){
+  if(!rows.length){$(id).replaceChildren(el('p',empty));return}
+  const t=document.createElement('table'), tr=t.createTHead().insertRow();
+  for(const name of headers)tr.append(el('th',name));
+  const body=t.createTBody();
+  for(const row of rows){
+    const r=body.insertRow();
+    for(const value of row){
+      const td=r.insertCell();td.append(value instanceof Node?value:String(value??'—'));
+    }
+  }
+  $(id).replaceChildren(t);
+}
+function details(node,items){
+  node.replaceChildren();
+  for(const [name,value] of items){
+    node.append(el('dt',name.replaceAll('_',' ')),el('dd',typeof value==='object'&&value?JSON.stringify(value):value));
+  }
+}
+function trade(p){
+  const button=el('button',market(p.market));
+  button.onclick=()=>{
+    $('title').textContent=market(p.market)+' · '+p.direction+' · '+p.leverage+'×';
+    const facts=el('dl'), evidence=el('dl'), learning=el('dl');
+    details(facts,[
+      ['Agent',p.account],['Strategy',p.hypothesis],['Opened UTC',time(p.opened)],['Closed UTC',time(p.closed)],
+      ['Expected hold',duration(p.hold_hours*3600)],['Actual hold',duration(p.hold_seconds??p.age_hours*3600)],
+      ['Quantity',num(p.quantity)],['Margin',gbp(p.margin_gbp)],['Notional',gbp(p.notional_gbp)],
+      ['Entry USD',num(p.entry)],['Exit USD',num(p.exit)],['Stop USD',num(p.stop_price)],['Target USD',num(p.target_price)],
+      ['Modeled margin buffer',pct(p.liquidation_buffer)],['Maintenance rate',pct(p.maintenance_rate)],
+      ['Expected move',pct(p.expected_move)],['Expected cost',pct(p.cost_fraction)],['Expected net',pct(p.expected_net)],
+      ['Gross',gbp(p.gross)],['Fee per side',pct(p.fee_rate)],['Entry fee',gbp(p.entry_fee)],['Total fees',gbp(p.fees)],['Funding estimate',gbp(p.funding)],
+      ['Net',gbp(p.net??p.unrealized)],['Exit reason',p.reason],['Thesis correct',verdict(p.thesis_correct)]
+    ]);
+    const {context,...factsAtEntry}=p.evidence||{};
+    const percentages=['prior_24h','prior_6h','hourly_range','fee_rate','confidence','local_net','mean_net','mean_gross','lower_net','validation_net','test_net','forecast_net','forecast_mae','cash_mae','benchmark_move'];
+    const label=([k,v])=>[k,k==='quote_time'?time(v):percentages.includes(k)?pct(v):v];
+    details(evidence,Object.entries({...factsAtEntry,...context}).map(label));
+    details(learning,Object.entries(p.learning||{}).map(label));
+    $('body').replaceChildren(el('p',p.thesis||'No pre-entry thesis recorded for this trade.'),facts);
+    if(evidence.childElementCount)$('body').append(el('h2','Evidence at entry'),evidence);
+    if(learning.childElementCount)$('body').append(el('h2','Research at entry'),learning);
+    $('detail').showModal();
+  };return button;
+}
+function portfolio(r){
+  const open=r.positions, fills=r.recent_fills;
+  const sum=(key,rows=open)=>rows.reduce((s,p)=>s+p[key],0);
+  const floating=open.every(p=>Number.isFinite(p.unrealized))?sum('unrealized'):null;
+  cards('summary',[
+    ['Main · USD',r.main_usd==null?'—':'$'+dec(r.main_usd),'main'],
+    ['Probes · realized net',gbp(r.realized),color(r.realized)],['Probes · unrealized',gbp(floating),color(floating)],
+    ['Closed trades',r.closed],['Net winners',r.wins],['Open positions',open.length]
+  ]);
+  cards('exposure',[
+    ['Long notional',gbp(sum('notional_gbp',open.filter(p=>p.side===1)))],
+    ['Short notional',gbp(sum('notional_gbp',open.filter(p=>p.side===-1)))],
+    ['Margin in use',gbp(sum('margin_gbp'))],['Closed fees',gbp(r.fees)],['Closed funding',gbp(r.funding),color(r.funding)],
+    ['Fees less funding',gbp(r.fees-r.funding)]
+  ]);
+  const base=p=>[trade(p),el('span',p.direction,p.side===1?'up':'down'),amount(p.net??p.unrealized),p.leverage+'×',gbp(p.notional_gbp),gbp(p.margin_gbp),num(p.entry)];
+  const headers=['Market','Side','Net P&L','Leverage','Notional','Margin','Entry USD'];
+  table('open',[...headers,'Held','Planned','Quantity','Strategy'],open.map(p=>[
+    ...base(p),duration(p.age_hours*3600),duration(p.hold_hours*3600),num(p.quantity),p.hypothesis
+  ]),'No open research positions. Check Markets for eligibility and Research for entry decisions.');
+  $('recent').textContent='Showing '+fills.length+' of '+r.closed+' trades. Gross includes spread and modeled slippage. Funding is signed.';
+  table('closed',[...headers,'Exit USD','Gross','Fees','Funding','Held','Thesis correct','Strategy','Exit reason'],fills.map(p=>[
+    ...base(p),num(p.exit),amount(p.gross),gbp(p.fees),amount(p.funding),duration(p.hold_seconds),verdict(p.thesis_correct),p.hypothesis,p.reason
+  ]),'No closed trades recorded.');
+}
+function markets(r){
+  const c=r.coverage||{}, trading=new Set(r.positions.map(p=>p.market));
+  cards('counts',[['Discovered',c.discovered],['Monitored',c.monitored],['Eligible',c.eligible],['Trading',trading.size],['Fresh bar sets',r.candle_markets.length]]);
+  const all=new Map((c.ranking||[]).map((m,i)=>[m.market,{...m,rank:i+1}]));
+  for(const [symbol,reason] of Object.entries(c.excluded||{})){
+    if(!all.has(symbol))all.set(symbol,{market:symbol,eligible:false,reason});
+  }
+  const query=$('symbol').value.trim().toUpperCase(), filter=$('filter').value;
+  const visible=[...all.values()].filter(m=>(m.market.includes(query)||market(m.market).includes(query))&&
+    (filter==='All'||(filter==='Trading'?trading.has(m.market):m.eligible===(filter==='Eligible'))));
+  table('rank',['Contract','#','Entry screen','Trading','Score','Spread bp','Depth USD','Volume USD','Volatility %','Reason'],visible.map(m=>[
+    m.market,m.rank,el('span',m.eligible?'Eligible':'Excluded',m.eligible?'up':''),trading.has(m.market)?'Yes':'—',
+    dec(m.score),dec(m.spread_bps),dec(m.depth_usd),dec(m.volume_usd),dec(m.volatility_pct),m.reason||c.excluded?.[m.market]||'—'
+  ]),all.size?'No matching markets.':'No ranking available. Check Feeds.');
+}
+function research(r){
+  const l=r.learning||{};
+  cards('activity',[['Quote cycles',r.scan_count],['Agents',r.accounts],['Hypotheses',r.distinct_hypotheses],
+    ['Valid outcomes',l.outcomes],['Clusters',l.clusters],['Excluded outcomes',l.excluded]]);
+  $('scope').textContent=l.scope||'';
+  table('scores',['Strategy','Side','Fee rate','Clusters','Gross mean','Net mean','Lower net','Confidence','Train / validation / test blocks','Test net','Loss blocks','Gains lost to costs','Allocation'],
+    (l.strategies||[]).map(s=>[s.hypothesis,s.side===1?'Long':'Short',pct(s.fee_rate),s.clusters,pct(s.mean_gross),pct(s.mean_net),pct(s.lower_net),pct(s.confidence),
+    [s.train_blocks,s.validation_blocks,s.test_blocks].join(' / '),pct(s.test_net),s.loss_blocks,s.cost_erased_blocks,s.allocation]),'No strategy evidence available yet.');
+  const q=$('agent').value.trim().toLowerCase();
+  table('agents',['Contract','Strategy','Balance','Entries','Last evaluation UTC','Decision','Agent ID'],
+    r.account_status.filter(a=>[a.id,a.market,a.entry_status,a.hypothesis].join(' ').toLowerCase().includes(q))
+      .map(a=>[market(a.market),a.hypothesis,gbp(a.balance),a.entries,time(a.last_evaluated),a.entry_status,a.id]),
+    q?'No matching accounts.':'No research accounts reported.');
+}
+function feeds(r){
+  const c=r.coverage||{},n=r.news||{};
+  details($('health'),[['Report UTC',time(r.updated)],['Catalog UTC',time(c.catalog_at)],['Ticker UTC',time(c.ticker_at)],
+    ['Quote cycles',r.scan_count],['Scan interval target',duration(r.scan_interval_seconds)],['Engine error',r.error||'None reported']]);
+  details($('publicHealth'),[['Heartbeat UTC',time(n.public_heartbeat)],['Error',n.public_error||'—']]);
+  table('incidents',['Published UTC','Incident','Status','Received UTC'],(n.public_events||[]).map(e=>[
+    time(e.ts),e.title,e.status,time(e.received_at)
+  ]),'No fresh incidents received.');
+  details($('bulletin'),[['Status',n.status||'Unavailable'],['Heartbeat UTC',time(n.heartbeat)],['Latest event',n.latest||'None received'],['Error',n.error||'—']]);
+  table('issues',['Market','Issue'],Object.entries(c.feed_errors||{}),'No individual feed errors reported.');
+}
+function draw(){
+  page=pages.includes(location.hash.slice(1))?location.hash.slice(1):pages[0];
+  for(const id of pages)$(id).hidden=page!==id;
+  for(const link of document.querySelectorAll('nav a')){
+    if(link.hash==='#'+page)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+  }
+  if(report)({portfolio,markets,research,feeds})[page](report);
+}
+async function update(){
+  try{
+    const res=await fetch('/api/report',{cache:'no-store',signal:AbortSignal.timeout(12000)});
+    if(!res.ok)throw Error('Dashboard HTTP '+res.status);
+    const r=await res.json();
+    if(r?.mode!=='public_perpetual_forward_paper')throw Error('Waiting for a forward paper report');
+    const age=Math.round(Date.now()/1000-r.updated);
+    const stale=!Number.isFinite(age)||age>90||age< -5;
+    $('status').className=r.error||stale?'down':'';
+    $('status').textContent=r.error?'Feed issue · '+r.error:(stale?'Stale or clock mismatch':'Report')+' · '+time(r.updated)+' UTC';
+    report=r;draw();
+  }catch(e){
+    $('status').className='down';
+    $('status').textContent=(report?'Last snapshot only · ':'')+e.message;
+  }finally{setTimeout(update,5000)}
+}
+window.addEventListener('hashchange',draw);
+for(const id of ['agent','symbol','filter'])$(id).addEventListener('input',draw);
+draw();update();
+</script>
+</body>
+</html>
