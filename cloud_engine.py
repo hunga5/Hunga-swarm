@@ -518,6 +518,15 @@ class Engine:
                      thesis=identity.hypothesis,entry_rule=identity.entry,exit_rule=identity.exit)
             clusters.add((f["base_id"],f["market"],f["signal_at"]))
             recent.append(f)
+        probe_recent=[]
+        for raw in self.db.execute("select * from probe_fills order by closed desc,agent limit 200"):
+            f=dict(zip(("agent","strategy","market","signal_at","opened","closed","entry","exit","quantity","net","fees","reason"),raw),side=1)
+            identity=ALL_BY_ID[f["strategy"]]
+            f.update(gross_execution_pnl=f["net"]+f["fees"],hold_seconds=f["closed"]-f["opened"],base_id=identity.base_id or identity.id,thesis=identity.hypothesis,entry_rule=identity.entry,exit_rule=identity.exit)
+            probe_recent.append(f)
+        probe_stats=self.db.execute("select count(*),coalesce(sum(net>0),0),coalesce(sum(net<0),0),coalesce(sum(fees),0) from probe_fills").fetchone()
+        probe_view=dict(closed=probe_stats[0],wins=probe_stats[1],losses=probe_stats[2],closed_fees=probe_stats[3],
+            realized=evolution_report["probe_realized"],open_positions=[dict(id=a.id,strategy=a.family,market=a.market_symbol or ALL_BY_ID[a.family].market,entry=a.entry,quantity=a.qty,unrealized=mark(a)-START-a.realized,stale=a.valuation_stale) for a in probes if a.qty],recent_trades=probe_recent)
         wide_activity=[dict(zip(("market","symbol","evaluations","last_eval","entries","closed"),x)) for x in self.db.execute("select * from wide_activity order by market")]
         expanded_report=dict(self.router.stats,enabled=self.expanded,portable_funded=sum(portable(ALL_BY_ID[a.family]) for a in working) if self.expanded else 0,
             portable_probes=sum(portable(ALL_BY_ID[a.family]) for a in probes) if self.expanded else 0,
@@ -539,7 +548,7 @@ class Engine:
             new_forward_active=sum(a.entries>0 for a in probes if ALL_BY_ID[a.family] in STRUCTURAL_REGISTRY) if self.structural and self.mode=="public_quote_forward_paper" else 0,
             programs=[dict(id=a.family,market=a.market_symbol,evaluations=a.evaluated,entries=a.entries,closed=a.trades,realized=a.realized,fees=a.fees,open=bool(a.qty),last_action=a.last_action) for a in probes if ALL_BY_ID[a.family] in STRUCTURAL_REGISTRY],
             passive=passive_summary(self.db) if self.structural else {})
-        report=dict(structural_research=structural_report,probe_learning=dict(self.probe_learning,enabled=self.probe_validation,observations=self.db.execute("select count(*) from probe_learning_samples").fetchone()[0]),opportunity_audit=self.cluster_report,cost_gate=cost_report,mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
+        report=dict(probe_view=probe_view,structural_research=structural_report,probe_learning=dict(self.probe_learning,enabled=self.probe_validation,observations=self.db.execute("select count(*) from probe_learning_samples").fetchone()[0]),opportunity_audit=self.cluster_report,cost_gate=cost_report,mode=self.mode,release=RELEASE,epoch=self.epoch,generated_at=time.time(),market_timestamp=t,
             timestamp_kind="local receipt",accounting_currency="GBP",month=month,agents=CAPACITY,
             implemented_strategies=len(working),base_mechanisms=len(BASE_REGISTRY)+(len(STRUCTURAL_REGISTRY) if self.structural else 0),conditional_challengers=len(working)-len(BASE_REGISTRY)-(len(STRUCTURAL_REGISTRY) if self.structural else 0),reserved_agents=idle,evaluated_agents=sum(a.last_evaluated_at>0 and t-a.last_evaluated_at<=MAX_AGE for a in working) if self.expanded else len(working),markets=sorted(set(MARKETS)|{x["symbol"] for x in wide_activity}),market_expansion=expanded_report,tournament=tournament,competition_evidence_ready=sum(a.trades-a.generation_trades_start>=20 for a in working),evolution=evolution_report,shadow_candidates=len(probes),shadow_observed_candidates=len(self.shadow_counts),shadow_signal_observations=sum(self.shadow_counts.values()),shadow_leaders=[dict(id=s.id,base=s.base_id,hypothesis=s.hypothesis,observations=self.shadow_counts.get(s.id,0)) for s in sorted((ALL_BY_ID[a.family] for a in probes),key=lambda x:(-self.shadow_counts.get(x.id,0),x.id))[:10]],competition_leaders=[dict(id=x["id"],strategy=x["family"],score=x["competition_score"],realized=x["current_realized"],trades=x["current_trades"],evidence_status=x["evidence_status"]) for x in ordered[:10]],
             forward_active_agents=sum(a.entries>0 for a in working) if self.mode=="public_quote_forward_paper" else 0,
