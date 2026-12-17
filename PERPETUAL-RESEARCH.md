@@ -1,0 +1,63 @@
+# Evolution V5 — long-horizon perpetual research pilot
+
+The default dashboard.py launcher now runs a separate paper-only perpetual
+research engine. It does **not** start the old spot agents or sub-minute
+shadow market workers. Existing V5 ledgers/reports remain on disk and are
+not migrated, deleted, or credited to the new pilot.
+
+Run `py -3 dashboard.py`, then open http://localhost:8766.
+The API is at /api/report (or /api/perps). The old report/export files are
+still readable from their original folder. A new extracted folder begins
+a fresh pilot; keep it if you want to resume its balances and open trades.
+
+## Scope
+
+Six actual Kraken public USD perpetuals: BTC, ETH, SOL, XRP, ADA, DOGE.
+Five rule families (momentum persistence, range compression release, failed
+range break, relative rotation, volume exhaustion). BTC cannot be relative
+to itself. 29 market/hypothesis combinations, each in two matched leverage
+cohorts (1x and 5x): 58 separate £500 simulated research accounts.
+**Five implemented hypotheses, not 58 unique strategies and not 1,000.**
+No promoted strategies. The separate £500 main account stays unallocated.
+
+Only completed hourly candles may generate signals. The latest signal bar
+can be evaluated only once and entry must occur within ten minutes of its
+close, at a contemporaneously received fresh perpetual bid/ask. No fill
+is retroactively assigned to historical bars. An already-open position
+normally exits after 12, 24, or 48 hours. Only an emergency adverse price
+move or modeled margin-stress exit can close it sooner, contingent on
+an observable sufficiently deep quote and funding data. If data is
+unavailable, the account remains open and marks may be unknown. If a
+session restarts late in an hour, it waits for a new completed hourly bar.
+
+The comparison uses 10% of realized account balance as modeled position
+margin, 1x or 5x gross notional relative to margin, actual contract
+quantity precision and displayed bid/ask depth, slippage assumption
+0.1% per leg, deliberately conservative 0.4% fee per leg inherited from
+earlier SWARM research (not a claim about current exchange fees).
+Entry cost screen checks quoted spread plus both fees/slippage against
+1.2%; the volatility-capacity screen is not a calibrated edge forecast.
+USD P&L is translated to GBP at observed GBP/USD midpoint. Funding is
+estimated from public hourly USD-per-unit funding rates, prorated across
+the observed holding interval; missing rate hours are not filled with
+zero. Actual exchange funding settlement, fees, precise liquidation
+rules, queue position, execution latency, account-wide leverage, gap
+liquidation and FX transaction costs are not reproduced. 5% of current
+notional is a conservative modeled maintenance threshold, not a real
+exchange rule. Losses can exceed modeled position margin in gaps; no
+real orders or claims of available retail derivatives access. Bar-based
+direction signals are unvalidated. Leverage changes risk and P&L
+magnitudes, not strategy diversity or fee-adjusted expectancy.
+
+Per-account positions and realized balance changes persist transactionally
+in perp-forward.sqlite (WAL). Synthetic tests persist to separate synthetic
+filenames. Report JSON is published atomically after each cycle. No
+promotion, reinvestment into main portfolio, or claim of profitability.
+Keep the local computer running; interrupted observations cannot be
+reconstructed as forward fills.
+
+Sources:
+- https://docs.kraken.com/api-reference/market-data/get-tickers
+- https://docs.kraken.com/api-reference/candles/market-candles
+- https://docs.kraken.com/api-reference/historical-funding-rates/historical-funding-rates
+- https://docs.kraken.com/api-reference/instrument-details/get-instruments

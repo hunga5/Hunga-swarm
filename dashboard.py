@@ -23,12 +23,29 @@ class Handler(BaseHTTPRequestHandler):
         if compressed:self.send_header('Content-Encoding','gzip')
         self.send_header('Content-Length',str(len(body))); self.end_headers()
         if self.command!='HEAD': self.wfile.write(body)
+class PerpHandler(Handler):
+    def do_GET(self):
+        path=urlsplit(self.path).path
+        if path=="/":
+            body=(ROOT/"perp_dashboard.html").read_bytes()
+            kind="text/html; charset=utf-8"
+        elif path in ("/api/report","/api/perps"):
+            try: body=json.dumps(json.loads((ROOT/"perp-forward-report.json").read_text()),allow_nan=False).encode()
+            except (OSError,ValueError): body=b"null"
+            kind="application/json"
+        else:
+            self.send_error(404);return
+        compressed=kind=="application/json" and "gzip" in self.headers.get("Accept-Encoding","").lower()
+        if compressed:body=gzip.compress(body,compresslevel=3)
+        self.send_response(200);self.send_header("Content-Type",kind);self.send_header("Cache-Control","no-store")
+        if compressed:self.send_header("Content-Encoding","gzip");self.send_header("Vary","Accept-Encoding")
+        self.send_header("Content-Length",str(len(body)));self.end_headers()
+        if self.command!="HEAD":self.wfile.write(body)
+
 if __name__=='__main__':
     from threading import Thread
-    from cloud_engine import run
-    from market_survey import run as survey_run
+    from perp_engine import run
+    # No legacy spot workers or market-survey micro-scalpers are started.
     Thread(target=run,args=(ROOT,),daemon=True).start()
-    Thread(target=survey_run,args=(ROOT,),daemon=True).start()
-    host='127.0.0.1' # V5 dev: local only, no unauthenticated remote exposure
-    ThreadingHTTPServer((host,int(os.environ.get('PORT','8766'))),Handler).serve_forever()
-
+    host='127.0.0.1'
+    ThreadingHTTPServer((host,int(os.environ.get('PORT','8766'))),PerpHandler).serve_forever()
